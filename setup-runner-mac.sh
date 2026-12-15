@@ -7,10 +7,19 @@
 # and the caffeinate daemon. Safe to re-run — configured runners are skipped.
 # A runner that GitHub deleted (after a long time offline) is registered again.
 #
-# Usage: ./setup-runner-mac.sh [runner-count]
+# Usage: ./setup-runner-mac.sh [--reconfigure] [runner-count]
+#
+# Settings: at the first run, the script asks for the runner URL, the runner
+# count, the runner name prefix and the labels. It saves them in runner.conf
+# next to this script. git ignores runner.conf, so a git pull keeps it. Later
+# runs use the saved settings and ask nothing. To change them, pass
+# --reconfigure (the saved values are the defaults), or edit runner.conf.
+#
 # A re-run reconciles the host to the runner count: it adds the missing
-# runners and removes the runners with a number above the count. The argument
-# overrides RUNNER_COUNT below for one run; it is not saved.
+# runners and removes the runners with a number above the count. The
+# runner-count argument overrides the saved count for one run; it is not saved.
+# On a host with no saved count and no runners, it is the default of the
+# count question.
 #
 # Registration tokens: generate them on your own machine, not here.
 #   Org:  https://github.com/organizations/ORG/settings/actions/runners/new
@@ -37,29 +46,265 @@
 
 set -euo pipefail
 
-# ---- edit these -------------------------------------------------------------
-RUNNER_URL="https://github.com/YOUR_ORG"   # org URL, or https://github.com/OWNER/REPO
-SCOPE="orgs/YOUR_ORG"                      # API path matching RUNNER_URL: orgs/ORG or repos/OWNER/REPO
-RUNNER_COUNT=4
-RUNNER_PREFIX="air-m1-"
-LABELS="self-hosted,macOS,ARM64,air-m1"
-# -----------------------------------------------------------------------------
-
-RUNNER_COUNT="${1:-$RUNNER_COUNT}"
-case "$RUNNER_COUNT" in
-  ''|*[!0-9]*) RUNNER_COUNT=0 ;;
-esac
-# Read the count as a decimal number. This rejects "00" and removes leading
-# zeros, so "seq 1 00" cannot count down to 0.
-RUNNER_COUNT=$((10#$RUNNER_COUNT))
-if [ "$RUNNER_COUNT" -lt 1 ]; then
-  echo "Usage: $0 [runner-count]  (a whole number, 1 or more)" >&2
-  exit 2
-fi
-
 BIN_DIR="$HOME/bin"
 AGENTS="$HOME/Library/LaunchAgents"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="$HERE/runner.conf"
+SETTINGS="RUNNER_URL RUNNER_COUNT RUNNER_PREFIX LABELS"
+
+usage() {
+  echo "Usage: $0 [--reconfigure] [runner-count]  (runner-count: a whole number, 1 or more)" >&2
+  exit 2
+}
+
+# Rosetta changes the answer of uname -m in a translated shell, so ask the hardware.
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+  ARCH=osx-arm64; ARCH_LABEL=ARM64
+else
+  ARCH=osx-x64; ARCH_LABEL=X64
+fi
+
+# Print $1 without whitespace at its start and end (a CR of a CRLF line too).
+trim() {
+  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# Each check function tests the value $1. If the value is good, the function
+# sets VALID to the value in its normal form and returns 0. Else it returns 1.
+check_url() {
+  local u=${1%/} re='^https://github\.com/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$'
+  u=${u%.git}
+  case "$u" in https://*) ;; *) u="https://$u" ;; esac
+  [[ $u =~ $re ]] || return 1
+  VALID=$u
+}
+check_count() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  # Read the count as a decimal number. This rejects "00" and removes leading
+  # zeros, so "seq 1 00" cannot count down to 0.
+  VALID=$((10#$1))
+  [ "$VALID" -ge 1 ]
+}
+check_prefix() {
+  local re='^[A-Za-z0-9._-]+$'
+  [[ $1 =~ $re ]] || return 1
+  VALID=$1
+}
+check_labels() {
+  local v re='^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$'
+  # Turn "a, b" into "a,b".
+  v=$(printf '%s' "$1" | sed 's/[[:space:]]*,[[:space:]]*/,/g')
+  [[ $v =~ $re ]] || return 1
+  VALID=$v
+}
+check_setting() {
+  case "$1" in
+    RUNNER_URL)    check_url "$2" ;;
+    RUNNER_COUNT)  check_count "$2" ;;
+    RUNNER_PREFIX) check_prefix "$2" ;;
+    LABELS)        check_labels "$2" ;;
+  esac
+}
+
+# Print URL $1 in its normal form, in lower case.
+norm_url() {
+  if check_url "$1"; then printf '%s' "$VALID"; else printf '%s' "$1"; fi \
+    | tr '[:upper:]' '[:lower:]'
+}
+# Return 0 if the URLs $1 and $2 name the same org or repo. GitHub ignores
+# the case of the names, so compare them in lower case.
+same_url() { [ "$(norm_url "$1")" = "$(norm_url "$2")" ]; }
+
+reconfigure=0
+count_arg=""
+for arg in "$@"; do
+  case "$arg" in
+    --reconfigure) reconfigure=1 ;;
+    -*) usage ;;
+    *) [ -z "$count_arg" ] || usage; count_arg=$arg ;;
+  esac
+done
+if [ -n "$count_arg" ]; then
+  check_count "$count_arg" || usage
+  count_arg=$VALID
+fi
+
+# Newer runners also write .runner_migrated. config.sh refuses to configure a
+# runner while .runner or .runner_migrated exists, so check both.
+# Print the config file of runner $1, or return 1 if the runner has none.
+runner_config() {
+  local f
+  for f in .runner .runner_migrated; do
+    if [ -f "$HOME/actions-runner-$1/$f" ]; then
+      echo "$HOME/actions-runner-$1/$f"
+      return 0
+    fi
+  done
+  return 1
+}
+is_configured() { runner_config "$1" >/dev/null; }
+
+# Find the runners on this host. Set HOST_COUNT to the highest runner number,
+# and HOST_URL and HOST_PREFIX to the URL and the name prefix of a registered
+# runner (empty if there is none). They are the defaults on a host that a
+# version of this script with settings in the script itself set up.
+HOST_COUNT=0 HOST_URL="" HOST_PREFIX=""
+for dir in "$HOME"/actions-runner-*; do
+  [ -d "$dir" ] || continue
+  i=${dir##*/actions-runner-}
+  case "$i" in ''|*[!0-9]*) continue ;; esac
+  if [ "$i" -gt "$HOST_COUNT" ]; then HOST_COUNT=$i; fi
+  if [ -n "$HOST_URL" ] || ! f=$(runner_config "$i"); then continue; fi
+  # The runner writes .runner with a UTF-8 BOM.
+  reg=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+print(d.get("gitHubUrl", ""))
+print(d.get("agentName", ""))
+' "$f" 2>/dev/null) || continue
+  HOST_URL=$(printf '%s\n' "$reg" | head -1)
+  name=$(printf '%s\n' "$reg" | tail -n +2)
+  # Remove the runner number at the end of the name: air-m1-3 -> air-m1-.
+  # Remove the number of the directory, so that a prefix that ends in a digit
+  # (m1 -> m13) stays whole. If the name has another number, remove all the
+  # digits at its end.
+  case "$name" in
+    *"$i") HOST_PREFIX=${name%"$i"} ;;
+    *)     HOST_PREFIX=${name%"${name##*[!0-9]}"} ;;
+  esac
+done
+
+# Print the default of setting $1 for a host with no saved value.
+default_setting() {
+  local host label
+  case "$1" in
+    RUNNER_URL) echo "$HOST_URL" ;;
+    RUNNER_COUNT)
+      # On a new host, the runner-count argument is the default.
+      if [ "$HOST_COUNT" -gt 0 ]; then echo "$HOST_COUNT"
+      elif [ -n "$count_arg" ]; then echo "$count_arg"
+      else echo 4; fi ;;
+    RUNNER_PREFIX)
+      if [ -n "$HOST_PREFIX" ]; then echo "$HOST_PREFIX"; return; fi
+      host=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
+      echo "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')-" ;;
+    LABELS)
+      # The prefix without its last separator is a label. A prefix such as
+      # "-" gives no label, so add none: an empty label fails the check.
+      label=${RUNNER_PREFIX%[-_.]}
+      echo "self-hosted,macOS,$ARCH_LABEL${label:+,$label}" ;;
+  esac
+}
+
+# Ask for setting $1, with the default $2 (can be empty), until the answer
+# passes the check. Store the answer in its normal form in the variable $1.
+ask_setting() {
+  local key=$1 default=$2 text hint value
+  case "$key" in
+    RUNNER_URL)
+      text="GitHub URL of the runners (https://github.com/ORG or https://github.com/OWNER/REPO)"
+      hint="Enter https://github.com/ORG or https://github.com/OWNER/REPO." ;;
+    RUNNER_COUNT)
+      text="Number of runners"
+      hint="Enter a whole number, 1 or more." ;;
+    RUNNER_PREFIX)
+      text="Runner name prefix (the runners are <prefix>1, <prefix>2, ...)"
+      hint="Use only letters, digits, '.', '_' and '-'." ;;
+    LABELS)
+      text="Runner labels, separated by commas"
+      hint="Separate the labels with commas. Use only letters, digits, '.', '_' and '-' in a label." ;;
+  esac
+  if [ -n "$default" ]; then text+=" [$default]"; fi
+  while :; do
+    # At end of input, stop: without this, the loop never ends.
+    if ! read -rp "$text: " value; then
+      echo; echo "No input for: $key" >&2; exit 1
+    fi
+    value=$(trim "$value")
+    [ -n "$value" ] || value=$default
+    if [ -z "$value" ]; then
+      echo "The answer is empty." >&2
+    elif check_setting "$key" "$value"; then
+      break
+    else
+      echo "$hint" >&2
+    fi
+  done
+  printf -v "$key" '%s' "$VALID"
+}
+
+echo "== Settings ($CONFIG) =="
+RUNNER_URL="" RUNNER_COUNT="" RUNNER_PREFIX="" LABELS=""
+# Read KEY=value lines. Do not source the file: it is data, not code.
+if [ -f "$CONFIG" ]; then
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    key=$(trim "$key")
+    # Accept a value in quotes, as in KEY="value".
+    value=$(trim "$value")
+    value=${value#[\"\']}
+    value=${value%[\"\']}
+    case " $SETTINGS " in
+      *" $key "*) printf -v "$key" '%s' "$value" ;;
+    esac
+  done < "$CONFIG"
+fi
+
+# Ask for each setting that is missing or bad, or for all of them with
+# --reconfigure. A good saved value is the default of its question.
+asked=0
+for key in $SETTINGS; do
+  value=${!key}
+  if [ -n "$value" ] && check_setting "$key" "$value"; then
+    printf -v "$key" '%s' "$VALID"
+    [ "$reconfigure" = 1 ] || continue
+    default=$VALID
+  else
+    if [ -n "$value" ]; then
+      echo "runner.conf has a bad value: $key=$value" >&2
+    fi
+    default=$(default_setting "$key")
+  fi
+  ask_setting "$key" "$default"
+  asked=1
+done
+
+if [ "$asked" = 1 ]; then
+  {
+    echo "# Settings of setup-runner-mac.sh. git ignores this file."
+    echo "# Edit it, or run ./setup-runner-mac.sh --reconfigure to change it."
+    for key in $SETTINGS; do
+      echo "$key=${!key}"
+    done
+  } > "$CONFIG.tmp"
+  mv "$CONFIG.tmp" "$CONFIG"
+  echo "Saved the settings in $CONFIG"
+fi
+
+for key in $SETTINGS; do
+  echo "  $key=${!key}"
+done
+if [ -n "$count_arg" ] && [ "$count_arg" != "$RUNNER_COUNT" ]; then
+  echo "  RUNNER_COUNT=$count_arg for this run only (from the argument)"
+  RUNNER_COUNT=$count_arg
+fi
+
+# The API path of the runners: orgs/ORG or repos/OWNER/REPO.
+path=${RUNNER_URL#https://github.com/}
+case "$path" in
+  */*) SCOPE="repos/$path" ;;
+  *)   SCOPE="orgs/$path" ;;
+esac
+
+# The script skips a runner that is registered, so a new URL or prefix does
+# not change the runners that exist. Say so, so that the mismatch is not silent.
+if [ -n "$HOST_URL" ] && ! same_url "$HOST_URL" "$RUNNER_URL"; then
+  echo "Warning: the runners on this Mac are registered for $HOST_URL, not $RUNNER_URL." >&2
+  echo "  The script registers only new runners for $RUNNER_URL." >&2
+fi
+if [ -n "$HOST_PREFIX" ] && [ "$HOST_PREFIX" != "$RUNNER_PREFIX" ]; then
+  echo "Warning: the runners on this Mac have names that start with $HOST_PREFIX, not $RUNNER_PREFIX." >&2
+  echo "  The script does not rename them, and the watchdog checks only $RUNNER_PREFIX* runners." >&2
+fi
 
 # Ask for a secret with the prompt $2 and store it in the variable $1. The
 # input is hidden, so an empty paste is easy to miss: ask again until the
@@ -162,21 +407,6 @@ if [ "$API_CODE" != "200" ]; then
   exit 1
 fi
 
-# Newer runners also write .runner_migrated. config.sh refuses to configure a
-# runner while .runner or .runner_migrated exists, so check both.
-# Print the config file of runner $1, or return 1 if the runner has none.
-runner_config() {
-  local f
-  for f in .runner .runner_migrated; do
-    if [ -f "$HOME/actions-runner-$1/$f" ]; then
-      echo "$HOME/actions-runner-$1/$f"
-      return 0
-    fi
-  done
-  return 1
-}
-is_configured() { runner_config "$1" >/dev/null; }
-
 # GitHub deletes a runner that stays offline for too long. The runner
 # directory still holds the old registration, so the script cannot skip it.
 # Return 0 if runner $1 is configured here but GitHub has no runner with its ID.
@@ -257,7 +487,6 @@ for i in ${extras[@]+"${extras[@]}"}; do
   echo "removed $name"
 done
 
-ARCH=osx-arm64
 # Latest version from the unauthenticated releases redirect (no API, no token).
 VER=$(curl -fsSI https://github.com/actions/runner/releases/latest \
   | awk -F'/tag/v' 'tolower($0) ~ /^location:/ {print $2}' | tr -d '\r\n')
