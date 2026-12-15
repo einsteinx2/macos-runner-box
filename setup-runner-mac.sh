@@ -1,25 +1,46 @@
 #!/bin/bash
 # setup-runner-mac.sh  (no gh, no account sign-in on this machine)
-# One-time setup for a headless MacBook (lid closed, no display) as a
-# dedicated GitHub Actions runner box.
+# Setup of a MacBook as a GitHub Actions runner box: a headless box (lid
+# closed, no display), or a dev Mac that also hosts runners.
 #
 # Run as the user that will own the runners; it sudos for the power settings
 # and the caffeinate daemon. Safe to re-run — configured runners are skipped.
 # A runner that GitHub deleted (after a long time offline) is registered again.
 #
-# Usage: ./setup-runner-mac.sh [--reconfigure] [runner-count]
+# Usage: ./setup-runner-mac.sh [--reconfigure] [--reregister]
+#   --reconfigure  ask all the settings again (the saved values are the defaults)
+#   --reregister   register each runner of this host again, to apply the labels
 #
 # Settings: at the first run, the script asks for the runner URL, the runner
-# count, the runner name prefix and the labels. It saves them in runner.conf
-# next to this script. git ignores runner.conf, so a git pull keeps it. Later
-# runs use the saved settings and ask nothing. To change them, pass
-# --reconfigure (the saved values are the defaults), or edit runner.conf.
+# name prefix, the labels of all the runners, the runner groups, and whether
+# the Mac stays awake. It saves them in runner.conf next to this script. git
+# ignores runner.conf, so a git pull keeps it. Later runs use the saved
+# settings and ask nothing. To change them, pass --reconfigure, or edit
+# runner.conf. An old runner.conf with RUNNER_COUNT=N reads as one group of N
+# runners with no name; the script then saves it in the new form.
 #
-# A re-run reconciles the host to the runner count: it adds the missing
-# runners and removes the runners with a number above the count. The
-# runner-count argument overrides the saved count for one run; it is not saved.
-# On a host with no saved count and no runners, it is the default of the
-# count question.
+# Runner groups: each group has a name, a count, and its own labels. The
+# runners of group G are <prefix>G-1, <prefix>G-2, ... in ~/actions-runner-G-<n>.
+# A group with no name (only as the only group) keeps the old layout:
+# <prefix>1, <prefix>2, ... in ~/actions-runner-<n>. A re-run reconciles the
+# host to the groups: it adds the missing runners and removes the runners that
+# no group wants. Use runners-manage.sh to turn runners off and on for a time.
+#
+# Labels: each runner gets LABELS and the labels of its group. The script
+# writes them to .runner-box-labels in the runner directory. If the labels
+# change, a re-run registers the runner again with the new labels. A runner
+# that an older version of this script registered has no such file; the
+# script does not touch it and prints a warning. --reregister applies the labels.
+#
+# Runners that runners-manage.sh turned off (~/.runner-watchdog/off) stay off:
+# the script installs their service, but does not start it.
+#
+# Keep-awake (KEEP_AWAKE=yes): no sleep, also with the lid closed. The script
+# saves the power settings in ~/.runner-watchdog/pmset-before, then changes
+# them and installs a caffeinate LaunchDaemon. With KEEP_AWAKE=no, it removes
+# the daemon and restores the saved settings. If an older version of this
+# script turned keep-awake on, there are no saved settings, so the script
+# runs "sudo pmset restoredefaults".
 #
 # Registration tokens: generate them on your own machine, not here.
 #   Org:  https://github.com/organizations/ORG/settings/actions/runners/new
@@ -34,6 +55,9 @@
 # It expires after 1 hour, and one token can remove all the extra runners in
 # that window. The script prompts for it; pass REMOVE_TOKEN=... to skip the prompt.
 #
+# The script never stores the registration token or the removal token: it
+# keeps them only in memory for one run.
+#
 # Watchdog token: a fine-grained PAT with ONLY
 #   org runners:  Organization permissions -> Self-hosted runners: Read-only
 #   repo runners: Repository permissions   -> Administration: Read-only
@@ -42,7 +66,7 @@
 # file exists, the script uses it, and asks for a new token if GitHub rejects it.
 # The script also uses this token to find the runners that GitHub deleted.
 #
-# Put runner-watchdog.sh next to this script.
+# Put runner-lib.sh and runner-watchdog.sh next to this script.
 
 set -euo pipefail
 
@@ -50,12 +74,19 @@ BIN_DIR="$HOME/bin"
 AGENTS="$HOME/Library/LaunchAgents"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CONFIG="$HERE/runner.conf"
-SETTINGS="RUNNER_URL RUNNER_COUNT RUNNER_PREFIX LABELS"
+SETTINGS="RUNNER_URL RUNNER_PREFIX LABELS KEEP_AWAKE"
 
 usage() {
-  echo "Usage: $0 [--reconfigure] [runner-count]  (runner-count: a whole number, 1 or more)" >&2
+  echo "Usage: $0 [--reconfigure] [--reregister]" >&2
   exit 2
 }
+
+if [ ! -f "$HERE/runner-lib.sh" ]; then
+  echo "Put runner-lib.sh next to this script." >&2
+  exit 1
+fi
+# shellcheck source=runner-lib.sh
+. "$HERE/runner-lib.sh"
 
 # Rosetta changes the answer of uname -m in a translated shell, so ask the hardware.
 if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
@@ -64,113 +95,47 @@ else
   ARCH=osx-x64; ARCH_LABEL=X64
 fi
 
-# Print $1 without whitespace at its start and end (a CR of a CRLF line too).
-trim() {
-  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
-}
-
-# Each check function tests the value $1. If the value is good, the function
-# sets VALID to the value in its normal form and returns 0. Else it returns 1.
-check_url() {
-  local u=${1%/} re='^https://github\.com/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$'
-  u=${u%.git}
-  case "$u" in https://*) ;; *) u="https://$u" ;; esac
-  [[ $u =~ $re ]] || return 1
-  VALID=$u
-}
-check_count() {
-  local digits
-  case "$1" in ''|*[!0-9]*) return 1 ;; esac
-  # Bash arithmetic overflows past 18 digits, and a huge number can wrap to a
-  # small one. Count the digits without the leading zeros, and refuse more than 9.
-  digits=${1#"${1%%[!0]*}"}
-  [ "${#digits}" -le 9 ] || return 1
-  # Read the count as a decimal number. This rejects "00" and removes leading
-  # zeros, so "seq 1 00" cannot count down to 0.
-  VALID=$((10#$1))
-  [ "$VALID" -ge 1 ]
-}
-check_prefix() {
-  local re='^[A-Za-z0-9._-]+$'
-  [[ $1 =~ $re ]] || return 1
-  VALID=$1
-}
-check_labels() {
-  local v re='^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$'
-  # Turn "a, b" into "a,b".
-  v=$(printf '%s' "$1" | sed 's/[[:space:]]*,[[:space:]]*/,/g')
-  [[ $v =~ $re ]] || return 1
-  VALID=$v
-}
-check_setting() {
-  case "$1" in
-    RUNNER_URL)    check_url "$2" ;;
-    RUNNER_COUNT)  check_count "$2" ;;
-    RUNNER_PREFIX) check_prefix "$2" ;;
-    LABELS)        check_labels "$2" ;;
-  esac
-}
-
-# Print URL $1 in its normal form, in lower case.
-norm_url() {
-  if check_url "$1"; then printf '%s' "$VALID"; else printf '%s' "$1"; fi \
-    | tr '[:upper:]' '[:lower:]'
-}
-# Return 0 if the URLs $1 and $2 name the same org or repo. GitHub ignores
-# the case of the names, so compare them in lower case.
-same_url() { [ "$(norm_url "$1")" = "$(norm_url "$2")" ]; }
-
 reconfigure=0
-count_arg=""
+reregister=0
 for arg in "$@"; do
   case "$arg" in
     --reconfigure) reconfigure=1 ;;
+    --reregister)  reregister=1 ;;
+    -h|--help) echo "Usage: $0 [--reconfigure] [--reregister]"; exit 0 ;;
     -*) usage ;;
-    *) [ -z "$count_arg" ] || usage; count_arg=$arg ;;
+    *)
+      echo "The runner-count argument is gone. Change the groups with --reconfigure" >&2
+      echo "or in runner.conf. To turn runners off for a time, use runners-manage.sh." >&2
+      usage ;;
   esac
 done
-if [ -n "$count_arg" ]; then
-  check_count "$count_arg" || usage
-  count_arg=$VALID
-fi
 
-# Newer runners also write .runner_migrated. config.sh refuses to configure a
-# runner while .runner or .runner_migrated exists, so check both.
-# Print the config file of runner $1, or return 1 if the runner has none.
-runner_config() {
-  local f
-  for f in .runner .runner_migrated; do
-    if [ -f "$HOME/actions-runner-$1/$f" ]; then
-      echo "$HOME/actions-runner-$1/$f"
-      return 0
-    fi
-  done
-  return 1
-}
-is_configured() { runner_config "$1" >/dev/null; }
-
-# Find the runners on this host. Set HOST_COUNT to the highest runner number,
-# and HOST_URL and HOST_PREFIX to the URL and the name prefix of a registered
-# runner (empty if there is none). They are the defaults on a host that a
-# version of this script with settings in the script itself set up.
-HOST_COUNT=0 HOST_URL="" HOST_PREFIX=""
-for dir in "$HOME"/actions-runner-*; do
-  [ -d "$dir" ] || continue
-  i=${dir##*/actions-runner-}
-  case "$i" in ''|*[!0-9]*) continue ;; esac
-  if [ "$i" -gt "$HOST_COUNT" ]; then HOST_COUNT=$i; fi
-  if [ -n "$HOST_URL" ] || ! f=$(runner_config "$i"); then continue; fi
-  # The runner writes .runner with a UTF-8 BOM.
-  reg=$(python3 -c '
+# Print the registration (gitHubUrl, then agentName) in the config file $1.
+# The runner writes .runner with a UTF-8 BOM.
+read_registration() {
+  python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8-sig"))
 print(d.get("gitHubUrl", ""))
 print(d.get("agentName", ""))
-' "$f" 2>/dev/null) || continue
+' "$1" 2>/dev/null
+}
+
+# Find the runners on this host. Set HOST_COUNT to the highest number of a
+# runner of the old layout (~/actions-runner-<n>), and HOST_URL and
+# HOST_PREFIX to the URL and the name prefix of a registered runner (empty if
+# there is none). They are the defaults on a host that a version of this
+# script with settings in the script itself set up.
+HOST_COUNT=0 HOST_URL="" HOST_PREFIX=""
+for i in $(host_runner_ids); do
+  parse_runner_id "$i"
+  if [ -z "$RID_GROUP" ] && [ "$RID_N" -gt "$HOST_COUNT" ]; then HOST_COUNT=$RID_N; fi
+  if [ -n "$HOST_URL" ] || ! f=$(runner_config "$i"); then continue; fi
+  reg=$(read_registration "$f") || continue
   HOST_URL=$(printf '%s\n' "$reg" | head -1)
   name=$(printf '%s\n' "$reg" | tail -n +2)
-  # Remove the runner number at the end of the name: air-m1-3 -> air-m1-.
-  # Remove the number of the directory, so that a prefix that ends in a digit
+  # Remove the runner id at the end of the name: air-m1-3 -> air-m1-.
+  # Remove the id of the directory, so that a prefix that ends in a digit
   # (m1 -> m13) stays whole. If the name has another number, remove all the
   # digits at its end.
   case "$name" in
@@ -179,89 +144,159 @@ print(d.get("agentName", ""))
   esac
 done
 
+check_setting() {
+  case "$1" in
+    RUNNER_URL)    check_url "$2" ;;
+    RUNNER_PREFIX) check_prefix "$2" ;;
+    LABELS)        check_labels "$2" ;;
+    KEEP_AWAKE)    check_yes_no "$2" ;;
+  esac
+}
+
 # Print the default of setting $1 for a host with no saved value.
 default_setting() {
   local host label
   case "$1" in
     RUNNER_URL) echo "$HOST_URL" ;;
-    RUNNER_COUNT)
-      # On a new host, the runner-count argument is the default.
-      if [ "$HOST_COUNT" -gt 0 ]; then echo "$HOST_COUNT"
-      elif [ -n "$count_arg" ]; then echo "$count_arg"
-      else echo 4; fi ;;
     RUNNER_PREFIX)
       if [ -n "$HOST_PREFIX" ]; then echo "$HOST_PREFIX"; return; fi
       host=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
-      echo "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')-" ;;
+      echo "$(lower "$host")-" ;;
     LABELS)
       # The prefix without its last separator is a label. A prefix such as
       # "-" gives no label, so add none: an empty label fails the check.
       label=${RUNNER_PREFIX%[-_.]}
       echo "self-hosted,macOS,$ARCH_LABEL${label:+,$label}" ;;
+    KEEP_AWAKE) echo yes ;;
   esac
 }
 
-# Ask for setting $1, with the default $2 (can be empty), until the answer
-# passes the check. Store the answer in its normal form in the variable $1.
-ask_setting() {
-  local key=$1 default=$2 text hint value
-  case "$key" in
-    RUNNER_URL)
-      text="GitHub URL of the runners (https://github.com/ORG or https://github.com/OWNER/REPO)"
-      hint="Enter https://github.com/ORG or https://github.com/OWNER/REPO." ;;
-    RUNNER_COUNT)
-      text="Number of runners"
-      hint="Enter a whole number, 1 or more." ;;
-    RUNNER_PREFIX)
-      text="Runner name prefix (the runners are <prefix>1, <prefix>2, ...)"
-      hint="Use only letters, digits, '.', '_' and '-'." ;;
-    LABELS)
-      text="Runner labels, separated by commas"
-      hint="Separate the labels with commas. Use only letters, digits, '.', '_' and '-' in a label." ;;
-  esac
+# Ask the question $3 until the answer passes the check function $5. $2 names
+# the value in the message at end of input, $4 is the hint for a bad answer,
+# and $6 is the default (can be empty). Store the answer in its normal form
+# (VALID) in the variable $1.
+ask() {
+  local var=$1 what=$2 text=$3 hint=$4 check=$5 default=${6:-} value
+  # A default that fails the check is no default.
+  if [ -n "$default" ] && ! "$check" "$default"; then default=""; fi
   if [ -n "$default" ]; then text+=" [$default]"; fi
   while :; do
     # At end of input, stop: without this, the loop never ends.
     if ! read -rp "$text: " value; then
-      echo; echo "No input for: $key" >&2; exit 1
+      echo; echo "No input for: $what" >&2; exit 1
     fi
     value=$(trim "$value")
     [ -n "$value" ] || value=$default
     if [ -z "$value" ]; then
       echo "The answer is empty." >&2
-    elif check_setting "$key" "$value"; then
+    elif "$check" "$value"; then
       break
     else
       echo "$hint" >&2
     fi
   done
-  printf -v "$key" '%s' "$VALID"
+  printf -v "$var" '%s' "$VALID"
 }
 
-echo "== Settings ($CONFIG) =="
-RUNNER_URL="" RUNNER_COUNT="" RUNNER_PREFIX="" LABELS=""
-# Read KEY=value lines. Do not source the file: it is data, not code.
-if [ -f "$CONFIG" ]; then
-  while IFS='=' read -r key value || [ -n "$key" ]; do
-    key=$(trim "$key")
-    # Accept a value in quotes, as in KEY="value".
-    value=$(trim "$value")
-    value=${value#[\"\']}
-    value=${value%[\"\']}
-    case " $SETTINGS " in
-      *" $key "*) printf -v "$key" '%s' "$value" ;;
-    esac
-  done < "$CONFIG"
-fi
+# Ask for setting $1, with the default $2 (can be empty).
+ask_setting() {
+  local key=$1 text hint check
+  case "$key" in
+    RUNNER_URL)
+      text="GitHub URL of the runners (https://github.com/ORG or https://github.com/OWNER/REPO)"
+      hint="Enter https://github.com/ORG or https://github.com/OWNER/REPO."
+      check=check_url ;;
+    RUNNER_PREFIX)
+      text="Runner name prefix (the runners are <prefix>1, ... or <prefix><group>-1, ...)"
+      hint="Use only letters, digits, '.', '_' and '-'."
+      check=check_prefix ;;
+    LABELS)
+      text="Labels for all runners, separated by commas"
+      hint="Separate the labels with commas. Use only letters, digits, '.', '_' and '-' in a label."
+      check=check_labels ;;
+    KEEP_AWAKE)
+      text="Keep the Mac awake, also with the lid closed? (yes/no)"
+      hint="Enter yes or no."
+      check=check_yes_no ;;
+  esac
+  ask "$key" "$key" "$text" "$hint" "$check" "$2"
+}
 
-# Ask for each setting that is missing or bad, or for all of them with
-# --reconfigure. A good saved value is the default of its question.
-asked=0
-for key in $SETTINGS; do
+# The check of a group name answer. "-" (no name) is allowed only if there
+# is one group. A name must not repeat a name of an earlier group.
+check_name_answer() {
+  if [ "$1" = - ]; then
+    [ "$NGROUPS" -eq 1 ] || return 1
+    VALID=""
+    return 0
+  fi
+  check_group_name "$1" || return 1
+  case " $ASKED_NAMES " in *" $1 "*) return 1 ;; esac
+}
+
+# Ask for the runner groups. Set GROUP_NAMES, GROUP_COUNTS and GROUP_LABELS.
+# The defaults are the saved GROUP lines. With none, on a host of the old
+# layout, the default is one group with no name of HOST_COUNT runners.
+ask_groups() {
+  local line i def_n def_name def_count def_labels hint a_name a_count a_labels
+  local -a dn=() dc=() dl=()
+  if [ "${#GROUP_LINES[@]}" -gt 0 ]; then
+    for line in "${GROUP_LINES[@]}"; do
+      if split_group "$line"; then
+        dn+=("$SG_NAME"); dc+=("$SG_COUNT"); dl+=("$SG_LABELS")
+      else
+        dn+=(""); dc+=(""); dl+=("")
+      fi
+    done
+  elif [ "$HOST_COUNT" -gt 0 ]; then
+    dn=(""); dc=("$HOST_COUNT"); dl=("")
+  fi
+  def_n=${#dn[@]}
+  [ "$def_n" -gt 0 ] || def_n=1
+  ask NGROUPS GROUP "Number of runner groups" "Enter a whole number, 1 or more." \
+    check_count "$def_n"
+  GROUP_NAMES=() GROUP_COUNTS=() GROUP_LABELS=()
+  ASKED_NAMES=""
+  for ((i = 0; i < NGROUPS; i++)); do
+    def_name="" def_count="" def_labels="-"
+    if [ "$i" -lt "${#dn[@]}" ]; then
+      def_name=${dn[i]:--}
+      def_count=${dc[i]}
+      def_labels=${dl[i]:--}
+    fi
+    # A new host: 4 runners in one group, as the older versions of this script.
+    if [ -z "$def_count" ]; then
+      if [ "$NGROUPS" -eq 1 ]; then def_count=4; else def_count=2; fi
+    fi
+    echo "Group $((i + 1)) of $NGROUPS:"
+    hint="Start with a lower-case letter. Then use lower-case letters, digits and '-'. Use a new name for each group."
+    a_name="" a_count="" a_labels=""
+    if [ "$NGROUPS" -eq 1 ]; then
+      ask a_name GROUP "  Name of the group (- = no name: runners <prefix>1, <prefix>2, ...)" \
+        "$hint Or enter - for no name." check_name_answer "$def_name"
+    else
+      ask a_name GROUP "  Name of the group" "$hint" check_name_answer "$def_name"
+    fi
+    ASKED_NAMES+=" $a_name"
+    ask a_count GROUP "  Number of runners in the group" "Enter a whole number, 1 or more." \
+      check_count "$def_count"
+    ask a_labels GROUP "  Labels for only these runners, separated by commas (- = none)" \
+      "Separate the labels with commas. Use only letters, digits, '.', '_' and '-' in a label. Or enter - for none." \
+      check_group_labels "$def_labels"
+    GROUP_NAMES+=("$a_name")
+    GROUP_COUNTS+=("$a_count")
+    GROUP_LABELS+=("$a_labels")
+  done
+}
+
+# Ask for setting $1 if it is missing or bad, or with --reconfigure. A good
+# saved value is the default of its question. Set asked to 1 if it asks.
+settle_setting() {
+  local key=$1 value default
   value=${!key}
   if [ -n "$value" ] && check_setting "$key" "$value"; then
     printf -v "$key" '%s' "$VALID"
-    [ "$reconfigure" = 1 ] || continue
+    [ "$reconfigure" = 1 ] || return 0
     default=$VALID
   else
     if [ -n "$value" ]; then
@@ -271,27 +306,38 @@ for key in $SETTINGS; do
   fi
   ask_setting "$key" "$default"
   asked=1
-done
+}
 
-if [ "$asked" = 1 ]; then
-  {
-    echo "# Settings of setup-runner-mac.sh. git ignores this file."
-    echo "# Edit it, or run ./setup-runner-mac.sh --reconfigure to change it."
-    for key in $SETTINGS; do
-      echo "$key=${!key}"
-    done
-  } > "$CONFIG.tmp"
-  mv "$CONFIG.tmp" "$CONFIG"
+echo "== Settings ($CONFIG) =="
+load_config "$CONFIG"
+asked=0
+settle_setting RUNNER_URL
+settle_setting RUNNER_PREFIX
+settle_setting LABELS
+if ! check_groups; then
+  if [ "${#GROUP_LINES[@]}" -gt 0 ]; then
+    echo "runner.conf has a bad value: $GROUP_ERROR" >&2
+  fi
+  ask_groups
+  asked=1
+elif [ "$reconfigure" = 1 ]; then
+  ask_groups
+  asked=1
+fi
+settle_setting KEEP_AWAKE
+
+# Save after a question, and save an old file (RUNNER_COUNT) in the new form.
+if [ "$asked" = 1 ] || [ "$CONF_OLD" = 1 ]; then
+  save_config "$CONFIG"
   echo "Saved the settings in $CONFIG"
 fi
 
 for key in $SETTINGS; do
   echo "  $key=${!key}"
 done
-if [ -n "$count_arg" ] && [ "$count_arg" != "$RUNNER_COUNT" ]; then
-  echo "  RUNNER_COUNT=$count_arg for this run only (from the argument)"
-  RUNNER_COUNT=$count_arg
-fi
+for g in "${!GROUP_NAMES[@]}"; do
+  echo "  GROUP=${GROUP_NAMES[g]}:${GROUP_COUNTS[g]}:${GROUP_LABELS[g]}"
+done
 
 # The API path of the runners: orgs/ORG or repos/OWNER/REPO.
 path=${RUNNER_URL#https://github.com/}
@@ -314,6 +360,7 @@ fi
 # Ask for a secret with the prompt $2 and store it in the variable $1. The
 # input is hidden, so an empty paste is easy to miss: ask again until the
 # answer is not empty. Remove whitespace, which a token never contains.
+# The secret stays in memory only: never write it to a file.
 prompt_secret() {
   local value
   while :; do
@@ -329,38 +376,16 @@ prompt_secret() {
   printf -v "$1" '%s' "$value"
 }
 
-echo "== Power: never sleep, even with the lid closed =="
-# disablesleep 1 is what lets a laptop stay awake with the lid closed and no
-# external display. Everything else is belt-and-suspenders.
-sudo pmset -a sleep 0 disksleep 0 displaysleep 2 disablesleep 1 \
-  standby 0 autopoweroff 0 hibernatemode 0 powernap 0 womp 1 tcpkeepalive 1
-pmset -g | grep -E 'sleep|disablesleep|standby' || true
-
-echo "== caffeinate LaunchDaemon (runs as root, before any login) =="
-sudo tee /Library/LaunchDaemons/com.ben.caffeinate.plist >/dev/null <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.ben.caffeinate</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/bin/caffeinate</string>
-    <string>-s</string>
-    <string>-i</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-</dict>
-</plist>
-EOF
-sudo chown root:wheel /Library/LaunchDaemons/com.ben.caffeinate.plist
-sudo chmod 644 /Library/LaunchDaemons/com.ben.caffeinate.plist
-sudo launchctl bootout system/com.ben.caffeinate 2>/dev/null || true
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.ben.caffeinate.plist
+if [ "$KEEP_AWAKE" = yes ]; then
+  echo "== Power: never sleep, even with the lid closed =="
+  keep_awake_on
+else
+  echo "== Power: normal sleep (KEEP_AWAKE=no) =="
+  keep_awake_off
+fi
 
 echo "== Watchdog token =="
-TOKEN_DIR="$HOME/.runner-watchdog"
+TOKEN_DIR="$STATE_DIR"
 mkdir -p "$TOKEN_DIR"; chmod 700 "$TOKEN_DIR"
 # WATCHDOG_TOKEN replaces a stored token, so a new token needs no prompt.
 if [ -n "${WATCHDOG_TOKEN:-}" ]; then
@@ -414,8 +439,9 @@ fi
 
 # GitHub deletes a runner that stays offline for too long. The runner
 # directory still holds the old registration, so the script cannot skip it.
-# Return 0 if runner $1 is configured here but GitHub has no runner with its ID.
-# Set REG_URL to the URL that the runner is registered for (empty if unknown).
+# Return 0 if runner id $1 is configured here but GitHub has no runner with
+# its ID. Set REG_URL to the URL that the runner is registered for (empty if
+# unknown).
 is_deleted_on_github() {
   local runner_file reg id
   REG_URL=""
@@ -441,71 +467,143 @@ print(d.get("gitHubUrl", ""))
   ! grep -qx "$id" <<< "$GITHUB_IDS"
 }
 
-echo "== Runners =="
-# Remove the runners with a number above RUNNER_COUNT.
-extras=()
-for dir in "$HOME"/actions-runner-*; do
-  [ -d "$dir" ] || continue
-  i=${dir##*/actions-runner-}
-  case "$i" in ''|*[!0-9]*) continue ;; esac
-  [ "$i" -gt "$RUNNER_COUNT" ] && extras+=("$i")
-done
-
-# Runner.Worker only exists while a runner executes a job. The pattern has no
-# $HOME prefix, because the process path differs from $HOME if $HOME holds a symlink.
 stop_if_busy() {
-  if pgrep -u "$(id -u)" -f "/actions-runner-$1/bin/Runner\.Worker" >/dev/null; then
-    echo "$RUNNER_PREFIX$1 is busy with a job. Wait for it to finish, then run this script again." >&2
+  if runner_busy "$1"; then
+    echo "$(runner_name "$1") is busy with a job. Wait for it to finish, then run this script again." >&2
     exit 1
   fi
 }
 
-if [ "${#extras[@]}" -gt 0 ]; then
-  echo "Runners above the count of $RUNNER_COUNT, to remove: ${extras[*]/#/$RUNNER_PREFIX}"
+# Print the runner names of the ids $@, separated by spaces.
+names_of() {
+  local id out=""
+  for id in "$@"; do out+="${out:+ }$(runner_name "$id")"; done
+  printf '%s' "$out"
+}
+
+# Remove the LaunchAgent of runner id $1, if it has one.
+uninstall_service() {
+  local dir label plist uid
+  dir=$(runner_dir "$1")
+  label=$(runner_agent_label "$1") || return 0
+  uid=$(id -u)
+  # Undo runners-stop.sh --persist and runners-manage.sh. A disabled label
+  # blocks a later runner with the same name.
+  launchctl enable "gui/$uid/$label" || true
+  plist=$(cat "$dir/.service")
+  if ! agent_loaded "$label" && [ "${plist#"$AGENTS"/}" != "$plist" ]; then
+    # svc.sh uninstall unloads the service first, which can fail for a
+    # service that is not loaded (a runner that is off). Remove the files
+    # that svc.sh uninstall removes.
+    rm -f "$plist" "$dir/.service"
+    return 0
+  fi
+  (
+    cd "$dir"
+    ./svc.sh stop || true
+    ./svc.sh uninstall
+  )
+}
+
+# Clear the local registration of runner id $1. The registration loop then
+# registers it again under the same name (config.sh --replace) and keeps its
+# files.
+clear_registration() {
+  local dir f
+  dir=$(runner_dir "$1")
+  # svc.sh install fails while the old plist exists, so remove the service too.
+  uninstall_service "$1"
+  for f in $REG_FILES "$LABELS_FILE"; do
+    rm -f "$dir/$f"
+  done
+  rm -f "$STATE_DIR/$(runner_name "$1").strikes"
+}
+
+echo "== Runners =="
+build_wanted
+
+# The runners on this host that no group wants: remove them.
+extras=()
+for id in $(host_runner_ids); do
+  is_wanted "$id" || extras+=("$id")
+done
+
+# The runners to register again: GitHub deleted them, their labels changed,
+# or --reregister. A runner of another URL keeps its registration.
+rereg=() unknown=() other_url=()
+for k in "${!WANTED_IDS[@]}"; do
+  id=${WANTED_IDS[k]}
+  is_configured "$id" || continue
+  name=$(runner_name "$id")
+  if is_deleted_on_github "$id"; then
+    echo "$name is configured here, but GitHub deleted it — registering it again"
+    rereg+=("$id")
+    continue
+  fi
+  labels=$(group_runner_labels "${WANTED_GROUPS[k]}")
+  lf="$(runner_dir "$id")/$LABELS_FILE"
+  changed=0
+  if [ "$reregister" = 1 ]; then
+    changed=1
+  elif [ -f "$lf" ]; then
+    [ "$(cat "$lf")" = "$labels" ] || changed=1
+  fi
+  if [ "$changed" = 0 ]; then
+    [ -f "$lf" ] || unknown+=("$id")
+    continue
+  fi
+  if [ -n "$REG_URL" ] && ! same_url "$REG_URL" "$RUNNER_URL"; then
+    other_url+=("$id")
+  elif [ "$reregister" = 1 ]; then
+    echo "$name: registering it again (--reregister)"
+    rereg+=("$id")
+  else
+    echo "$name: the labels changed to $labels — registering it again"
+    rereg+=("$id")
+  fi
+done
+if [ "${#unknown[@]}" -gt 0 ]; then
+  echo "Warning: the labels of these runners are unknown (an older version of this script registered them): $(names_of "${unknown[@]}")" >&2
+  echo "  Run ./setup-runner-mac.sh --reregister to apply the labels." >&2
+fi
+if [ "${#other_url[@]}" -gt 0 ]; then
+  echo "Warning: these runners are registered for another URL, so the script does not register them again: $(names_of "${other_url[@]}")" >&2
 fi
 
-# Check all the extra runners before the script removes a runner.
+if [ "${#extras[@]}" -gt 0 ]; then
+  echo "Runners that no group wants, to remove: $(names_of "${extras[@]}")"
+fi
+
+# Check all the runners to remove or register again before the first change.
+for id in ${extras[@]+"${extras[@]}"} ${rereg[@]+"${rereg[@]}"}; do
+  stop_if_busy "$id"
+done
+
 need_remove_token=0
 # The removal token must come from the URL that the runners are registered for.
 remove_url=$RUNNER_URL
-for i in ${extras[@]+"${extras[@]}"}; do
-  dir="$HOME/actions-runner-$i"
-  stop_if_busy "$i"
+for id in ${extras[@]+"${extras[@]}"}; do
   # A runner that GitHub deleted needs no removal on GitHub.
-  if is_configured "$i" && ! is_deleted_on_github "$i"; then
+  if is_configured "$id" && ! is_deleted_on_github "$id"; then
     need_remove_token=1
     if [ -n "$REG_URL" ]; then remove_url=$REG_URL; fi
   fi
 done
+
+need_token=0
+[ "${#rereg[@]}" -eq 0 ] || need_token=1
+for id in "${WANTED_IDS[@]}"; do
+  is_configured "$id" || need_token=1
+done
+
+# Ask for the tokens before the first change, so that a missing token
+# changes nothing. The tokens stay in memory only.
 if [ "$need_remove_token" = 1 ] && [ -z "${REMOVE_TOKEN:-}" ]; then
   prompt_secret REMOVE_TOKEN "Removal token for $remove_url"
 fi
-
-for i in ${extras[@]+"${extras[@]}"}; do
-  name="$RUNNER_PREFIX$i"
-  dir="$HOME/actions-runner-$i"
-  # Check again. The runner can accept a job while the script waits for the token.
-  stop_if_busy "$i"
-  remove=0
-  if is_configured "$i" && ! is_deleted_on_github "$i"; then remove=1; fi
-  (
-    cd "$dir"
-    # svc.sh install writes .service, so the file shows that the LaunchAgent exists.
-    if [ -f .service ]; then
-      # Undo runners-stop.sh --persist. A disabled label blocks a later runner
-      # with the same name.
-      launchctl enable "gui/$(id -u)/$(basename "$(cat .service)" .plist)" || true
-      ./svc.sh stop || true
-      ./svc.sh uninstall
-    fi
-    if [ "$remove" = 1 ]; then
-      ./config.sh remove --token "$REMOVE_TOKEN"
-    fi
-  )
-  rm -rf "$dir"
-  rm -f "$HOME/.runner-watchdog/$name.strikes"
-  echo "removed $name"
-done
+if [ "$need_token" = 1 ] && [ -z "${REG_TOKEN:-}" ]; then
+  prompt_secret REG_TOKEN "Registration token for $RUNNER_URL"
+fi
 
 # Latest version from the unauthenticated releases redirect (no API, no token).
 VER=$(curl -fsSI https://github.com/actions/runner/releases/latest \
@@ -525,44 +623,46 @@ if [ ! -f "$TARBALL" ]; then
   mv "$TARBALL.part" "$TARBALL"
 fi
 
-# Clear the local registration of each runner that GitHub deleted. The loop
-# below then registers it again under the same name and keeps its files.
-for i in $(seq 1 "$RUNNER_COUNT"); do
-  is_deleted_on_github "$i" || continue
-  name="$RUNNER_PREFIX$i"
-  echo "$name is configured here, but GitHub deleted it — clearing the local registration"
-  stop_if_busy "$i"
-  (
-    cd "$HOME/actions-runner-$i"
-    # svc.sh install fails while the old plist exists, so remove the service too.
-    if [ -f .service ]; then
-      launchctl enable "gui/$(id -u)/$(basename "$(cat .service)" .plist)" || true
-      ./svc.sh stop || true
-      ./svc.sh uninstall
-    fi
-    rm -f .runner .runner_migrated .credentials .credentials_migrated \
-      .credentials_rsaparams .service
-  )
-  rm -f "$HOME/.runner-watchdog/$name.strikes"
+for id in ${extras[@]+"${extras[@]}"}; do
+  name=$(runner_name "$id")
+  dir=$(runner_dir "$id")
+  # Check again. The runner can accept a job while the script waits for the token.
+  stop_if_busy "$id"
+  remove=0
+  if is_configured "$id" && ! is_deleted_on_github "$id"; then remove=1; fi
+  uninstall_service "$id"
+  if [ "$remove" = 1 ]; then
+    (cd "$dir" && ./config.sh remove --token "$REMOVE_TOKEN")
+  fi
+  rm -rf "$dir"
+  rm -f "$STATE_DIR/$name.strikes"
+  off_remove "$name"
+  echo "removed $name"
 done
 
-need_token=0
-for i in $(seq 1 "$RUNNER_COUNT"); do
-  is_configured "$i" || need_token=1
+for id in ${rereg[@]+"${rereg[@]}"}; do
+  stop_if_busy "$id"
+  clear_registration "$id"
 done
-if [ "$need_token" = 1 ] && [ -z "${REG_TOKEN:-}" ]; then
-  prompt_secret REG_TOKEN "Registration token for $RUNNER_URL"
-fi
 
-for i in $(seq 1 "$RUNNER_COUNT"); do
-  name="$RUNNER_PREFIX$i"
-  dir="$HOME/actions-runner-$i"
+uid=$(id -u)
+off_names=()
+for k in "${!WANTED_IDS[@]}"; do
+  id=${WANTED_IDS[k]}
+  name=$(runner_name "$id")
+  dir=$(runner_dir "$id")
+  off=0
+  if is_off "$name"; then off=1; off_names+=("$name"); fi
   # svc.sh install writes .service. A configured runner with no .service is
   # registered but has no LaunchAgent, because an earlier run failed after config.sh.
   configured=0
-  if is_configured "$i"; then configured=1; fi
+  if is_configured "$id"; then configured=1; fi
   if [ "$configured" = 1 ] && [ -f "$dir/.service" ]; then
     echo "$name already configured in $dir — skipping"
+    # runners-manage.sh disabled it already. Disable it again, in case.
+    if [ "$off" = 1 ]; then
+      launchctl disable "gui/$uid/$(runner_agent_label "$id")"
+    fi
     continue
   fi
   if [ "$configured" = 1 ]; then
@@ -571,15 +671,23 @@ for i in $(seq 1 "$RUNNER_COUNT"); do
     mkdir -p "$dir"
     tar xzf "$TARBALL" -C "$dir"
   fi
+  labels=$(group_runner_labels "${WANTED_GROUPS[k]}")
   (
     cd "$dir"
     if [ "$configured" = 0 ]; then
       ./config.sh --url "$RUNNER_URL" --token "$REG_TOKEN" --name "$name" \
-        --labels "$LABELS" --unattended --replace
+        --labels "$labels" --unattended --replace
+      printf '%s\n' "$labels" > "$LABELS_FILE"
     fi
     ./svc.sh install    # creates ~/Library/LaunchAgents/actions.runner.<scope>.<name>.plist with KeepAlive
-    ./svc.sh start
   )
+  if [ "$off" = 1 ]; then
+    # runners-manage.sh turned this runner off: keep it off, also after a reboot.
+    launchctl disable "gui/$uid/$(runner_agent_label "$id")"
+    echo "$name is off (runners-manage.sh) — service installed, not started"
+  else
+    (cd "$dir" && ./svc.sh start)
+  fi
 done
 
 echo "== Watchdog LaunchAgent (every 2 minutes) =="
@@ -610,6 +718,9 @@ launchctl bootout "gui/$(id -u)/com.ben.runner-watchdog" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$AGENTS/com.ben.runner-watchdog.plist"
 
 echo
+if [ "${#off_names[@]}" -gt 0 ]; then
+  echo "Off (runners-manage.sh turns them on): ${off_names[*]}"
+fi
 echo "Done. Check:"
 echo "  launchctl list | grep -E 'actions.runner|com.ben'"
 echo "  tail -f ~/Library/Logs/runner-watchdog.log"
