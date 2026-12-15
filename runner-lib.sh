@@ -112,6 +112,33 @@ check_yes_no() {
   esac
 }
 
+# Ask the question $3 until the answer passes the check function $5. $2 names
+# the value in the message at end of input, $4 is the hint for a bad answer,
+# and $6 is the default (can be empty). Store the answer in its normal form
+# (VALID) in the variable $1.
+ask() {
+  local var=$1 what=$2 text=$3 hint=$4 check=$5 default=${6:-} value
+  # A default that fails the check is no default.
+  if [ -n "$default" ] && ! "$check" "$default"; then default=""; fi
+  if [ -n "$default" ]; then text+=" [$default]"; fi
+  while :; do
+    # At end of input, stop: without this, the loop never ends.
+    if ! read -rp "$text: " value; then
+      echo; echo "No input for: $what" >&2; exit 1
+    fi
+    value=$(trim "$value")
+    [ -n "$value" ] || value=$default
+    if [ -z "$value" ]; then
+      echo "The answer is empty." >&2
+    elif "$check" "$value"; then
+      break
+    else
+      echo "$hint" >&2
+    fi
+  done
+  printf -v "$var" '%s' "$VALID"
+}
+
 # Print URL $1 in its normal form, in lower case.
 norm_url() {
   if check_url "$1"; then printf '%s' "$VALID"; else printf '%s' "$1"; fi \
@@ -342,12 +369,18 @@ runner_busy() {
   pgrep -u "$(id -u)" -f "/actions-runner-$1/bin/Runner\.Worker" >/dev/null
 }
 
-# Print the LaunchAgent label of runner id $1. svc.sh install writes the
+# Print the LaunchAgent plist of runner id $1. svc.sh install writes the
 # plist path to .service. Return 1 if the runner has no service.
+runner_plist() {
+  [ -f "$HOME/actions-runner-$1/.service" ] || return 1
+  cat "$HOME/actions-runner-$1/.service"
+}
+
+# Print the LaunchAgent label of runner id $1. Return 1 if the runner has no
+# service.
 runner_agent_label() {
   local p
-  [ -f "$HOME/actions-runner-$1/.service" ] || return 1
-  p=$(cat "$HOME/actions-runner-$1/.service")
+  p=$(runner_plist "$1") || return 1
   p=${p##*/}
   printf '%s' "${p%.plist}"
 }

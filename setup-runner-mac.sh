@@ -171,33 +171,6 @@ default_setting() {
   esac
 }
 
-# Ask the question $3 until the answer passes the check function $5. $2 names
-# the value in the message at end of input, $4 is the hint for a bad answer,
-# and $6 is the default (can be empty). Store the answer in its normal form
-# (VALID) in the variable $1.
-ask() {
-  local var=$1 what=$2 text=$3 hint=$4 check=$5 default=${6:-} value
-  # A default that fails the check is no default.
-  if [ -n "$default" ] && ! "$check" "$default"; then default=""; fi
-  if [ -n "$default" ]; then text+=" [$default]"; fi
-  while :; do
-    # At end of input, stop: without this, the loop never ends.
-    if ! read -rp "$text: " value; then
-      echo; echo "No input for: $what" >&2; exit 1
-    fi
-    value=$(trim "$value")
-    [ -n "$value" ] || value=$default
-    if [ -z "$value" ]; then
-      echo "The answer is empty." >&2
-    elif "$check" "$value"; then
-      break
-    else
-      echo "$hint" >&2
-    fi
-  done
-  printf -v "$var" '%s' "$VALID"
-}
-
 # Ask for setting $1, with the default $2 (can be empty).
 ask_setting() {
   local key=$1 text hint check
