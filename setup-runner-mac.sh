@@ -410,15 +410,27 @@ fi
 # GitHub deletes a runner that stays offline for too long. The runner
 # directory still holds the old registration, so the script cannot skip it.
 # Return 0 if runner $1 is configured here but GitHub has no runner with its ID.
+# Set REG_URL to the URL that the runner is registered for (empty if unknown).
 is_deleted_on_github() {
-  local runner_file id
+  local runner_file reg id
+  REG_URL=""
   runner_file=$(runner_config "$1") || return 1
   # The runner writes .runner with a UTF-8 BOM. If the file is unreadable,
   # keep the runner: a false "deleted" would clear a good registration.
-  id=$(python3 -c '
+  reg=$(python3 -c '
 import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["agentId"])
+d = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+print(d["agentId"])
+print(d.get("gitHubUrl", ""))
 ' "$runner_file" 2>/dev/null) || return 1
+  id=$(printf '%s\n' "$reg" | head -1)
+  REG_URL=$(printf '%s\n' "$reg" | tail -n +2)
+  # GITHUB_IDS holds only the runners of RUNNER_URL. A runner that is
+  # registered for another URL is not in it, but GitHub did not delete it.
+  # Keep that runner: a false "deleted" would clear a good registration.
+  if [ -n "$REG_URL" ] && ! same_url "$REG_URL" "$RUNNER_URL"; then
+    return 1
+  fi
   # A here-string, not a pipe: with pipefail, an early grep -q exit can make
   # the pipe fail and mark a live runner as deleted.
   ! grep -qx "$id" <<< "$GITHUB_IDS"
@@ -449,16 +461,19 @@ fi
 
 # Check all the extra runners before the script removes a runner.
 need_remove_token=0
+# The removal token must come from the URL that the runners are registered for.
+remove_url=$RUNNER_URL
 for i in ${extras[@]+"${extras[@]}"}; do
   dir="$HOME/actions-runner-$i"
   stop_if_busy "$i"
   # A runner that GitHub deleted needs no removal on GitHub.
   if is_configured "$i" && ! is_deleted_on_github "$i"; then
     need_remove_token=1
+    if [ -n "$REG_URL" ]; then remove_url=$REG_URL; fi
   fi
 done
 if [ "$need_remove_token" = 1 ] && [ -z "${REMOVE_TOKEN:-}" ]; then
-  prompt_secret REMOVE_TOKEN "Removal token for $RUNNER_URL"
+  prompt_secret REMOVE_TOKEN "Removal token for $remove_url"
 fi
 
 for i in ${extras[@]+"${extras[@]}"}; do
