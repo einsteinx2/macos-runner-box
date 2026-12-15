@@ -169,8 +169,8 @@ print_status() {
   local g k name state work note not_set_up="" not_loaded=""
   if keep_awake_active; then
     echo "Keep-awake: on"
-  elif [ -f "$PMSET_SNAPSHOT" ]; then
-    echo "Keep-awake: off, but the power settings are changed (pass --awake no to restore them)"
+  elif keep_awake_mixed; then
+    echo "Keep-awake: partly on (an earlier change stopped). Pass --awake yes or --awake no to finish it."
   else
     echo "Keep-awake: off"
   fi
@@ -260,11 +260,10 @@ if [ "$status_only" = 1 ] || { [ "$interactive" = 0 ] && [ "${#runs[@]}" -eq 0 ]
 fi
 
 if keep_awake_active; then awake_now=yes; else awake_now=no; fi
-# A keep-awake "on" that stopped before it installed the caffeinate daemon
-# leaves a power snapshot and changed settings. The state is then mixed, so
-# apply a yes or a no answer even if it equals awake_now.
+# A keep-awake change that stopped halfway leaves a mixed state (see
+# keep_awake_mixed). Then apply a yes or a no answer even if it equals awake_now.
 awake_mixed=0
-if [ "$awake_now" = no ] && [ -f "$PMSET_SNAPSHOT" ]; then awake_mixed=1; fi
+if keep_awake_mixed; then awake_mixed=1; fi
 
 if [ "$interactive" = 1 ]; then
   print_status

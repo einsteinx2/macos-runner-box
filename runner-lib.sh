@@ -432,11 +432,27 @@ off_remove() {
 # ---------------------------------------------------------------------------
 # Keep-awake: no sleep, also with the lid closed
 
-# Return 0 if keep-awake is on (the caffeinate LaunchDaemon exists).
-keep_awake_active() { [ -f "$CAFFEINATE_PLIST" ]; }
+# Return 0 if launchd has the caffeinate daemon loaded. launchctl print of a
+# system service needs no root.
+caffeinate_loaded() {
+  launchctl print "system/$CAFFEINATE_LABEL" >/dev/null 2>&1
+}
 
-# Turn keep-awake on. Save the power settings first, unless a snapshot
-# exists or keep-awake is on already. Safe to run again. Uses sudo.
+# Return 0 if keep-awake is on: the caffeinate LaunchDaemon exists and launchd
+# has it loaded.
+keep_awake_active() {
+  [ -f "$CAFFEINATE_PLIST" ] && caffeinate_loaded
+}
+
+# Return 0 if keep-awake is partly on: a power snapshot or the caffeinate
+# daemon plist exists, or launchd has the daemon loaded, but keep_awake_active
+# is false. An interrupted "on" or "off" leaves this state.
+keep_awake_mixed() {
+  ! keep_awake_active && { [ -f "$PMSET_SNAPSHOT" ] || [ -f "$CAFFEINATE_PLIST" ] || caffeinate_loaded; }
+}
+
+# Turn keep-awake on. Save the power settings first, unless a snapshot or
+# the caffeinate daemon plist exists. Safe to run again. Uses sudo.
 keep_awake_on() {
   local sd
   mkdir -p "$STATE_DIR"
@@ -445,7 +461,7 @@ keep_awake_on() {
   # setup script changed the power settings already. A snapshot now holds the
   # keep-awake values, and keep_awake_off would restore them. Save no snapshot,
   # so that keep_awake_off runs "pmset restoredefaults".
-  if [ ! -f "$PMSET_SNAPSHOT" ] && ! keep_awake_active; then
+  if [ ! -f "$PMSET_SNAPSHOT" ] && [ ! -f "$CAFFEINATE_PLIST" ]; then
     # pmset -g shows SleepDisabled (the disablesleep setting) only if it is set.
     sd=$(pmset -g | awk '$1 == "SleepDisabled" { print $2 }')
     case "$sd" in ''|*[!0-9]*) sd=0 ;; esac
@@ -518,17 +534,24 @@ restore_power_settings() {
   sudo pmset -a disablesleep "$sd"
 }
 
-# Turn keep-awake off. Remove the caffeinate LaunchDaemon, then restore the
-# power settings from the snapshot. With no snapshot, if the daemon existed
-# (an older version of the setup script set up the Mac), restore the pmset
-# defaults. With neither, change nothing. Safe to run again. Uses sudo.
+# Turn keep-awake off. Stop and remove the caffeinate LaunchDaemon, then
+# restore the power settings from the snapshot. With no snapshot, if the
+# daemon plist existed (an older version of the setup script set up the Mac),
+# restore the pmset defaults. With no snapshot, no plist and no loaded daemon,
+# change nothing. Safe to run again. Uses sudo.
 keep_awake_off() {
-  local had_daemon=0
+  local had_daemon=0 stopped=0
   if [ -f "$CAFFEINATE_PLIST" ]; then
     had_daemon=1
     sudo launchctl bootout "system/$CAFFEINATE_LABEL" 2>/dev/null || true
     sudo rm -f "$CAFFEINATE_PLIST"
     echo "Removed the caffeinate LaunchDaemon."
+  elif caffeinate_loaded; then
+    # The daemon is loaded with no plist: an earlier "off" removed the plist,
+    # but its bootout failed (for example, a failed sudo password).
+    sudo launchctl bootout "system/$CAFFEINATE_LABEL" 2>/dev/null || true
+    stopped=1
+    echo "Stopped the caffeinate LaunchDaemon."
   fi
   if [ -f "$PMSET_SNAPSHOT" ]; then
     restore_power_settings
@@ -537,7 +560,7 @@ keep_awake_off() {
   elif [ "$had_daemon" = 1 ]; then
     sudo pmset restoredefaults
     echo "No saved power settings, so the script ran 'sudo pmset restoredefaults'."
-  else
+  elif [ "$stopped" = 0 ]; then
     echo "Keep-awake is off. Nothing to change."
   fi
 }
