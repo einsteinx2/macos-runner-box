@@ -167,7 +167,13 @@ group_title() {
 
 print_status() {
   local g k name state work note not_set_up="" not_loaded=""
-  if keep_awake_active; then echo "Keep-awake: on"; else echo "Keep-awake: off"; fi
+  if keep_awake_active; then
+    echo "Keep-awake: on"
+  elif [ -f "$PMSET_SNAPSHOT" ]; then
+    echo "Keep-awake: off, but the power settings are changed (pass --awake no to restore them)"
+  else
+    echo "Keep-awake: off"
+  fi
   for g in "${!GROUP_NAMES[@]}"; do
     count_on "$g"
     echo "$(group_title "$g"): $ON_COUNT/${GROUP_COUNTS[g]} on"
@@ -254,6 +260,11 @@ if [ "$status_only" = 1 ] || { [ "$interactive" = 0 ] && [ "${#runs[@]}" -eq 0 ]
 fi
 
 if keep_awake_active; then awake_now=yes; else awake_now=no; fi
+# A keep-awake "on" that stopped before it installed the caffeinate daemon
+# leaves a power snapshot and changed settings. The state is then mixed, so
+# apply a yes or a no answer even if it equals awake_now.
+awake_mixed=0
+if [ "$awake_now" = no ] && [ -f "$PMSET_SNAPSHOT" ]; then awake_mixed=1; fi
 
 if [ "$interactive" = 1 ]; then
   print_status
@@ -270,9 +281,14 @@ if [ "$interactive" = 1 ]; then
       check_run_count "$ON_COUNT"
     targets[g]=$answer
   done
-  ask answer KEEP_AWAKE "Keep the Mac awake? (yes/no)" "Enter yes or no." check_yes_no "$awake_now"
-  # The current value (Enter) changes nothing, also not runner.conf.
-  if [ "$answer" != "$awake_now" ]; then awake=$answer; fi
+  # In the mixed state, the question has no default: Enter must not run sudo
+  # and change the power settings. The user answers yes or no.
+  awake_default=$awake_now
+  if [ "$awake_mixed" = 1 ]; then awake_default=""; fi
+  ask answer KEEP_AWAKE "Keep the Mac awake? (yes/no)" "Enter yes or no." check_yes_no "$awake_default"
+  # The current value (Enter) changes nothing, also not runner.conf. In the
+  # mixed state, each answer applies.
+  if [ "$answer" != "$awake_now" ] || [ "$awake_mixed" = 1 ]; then awake=$answer; fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -386,7 +402,7 @@ for k in ${starts[@]+"${starts[@]}"}; do
 done
 
 if [ -n "$awake" ]; then
-  if [ "$awake" != "$awake_now" ]; then
+  if [ "$awake" != "$awake_now" ] || [ "$awake_mixed" = 1 ]; then
     if [ "$awake" = yes ]; then keep_awake_on; else keep_awake_off; fi
     changed=1
   fi

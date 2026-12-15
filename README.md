@@ -77,6 +77,8 @@ With `KEEP_AWAKE=yes`, the Mac never sleeps, also with the lid closed and no dis
 
 Each run of `setup-runner-mac.sh` applies `KEEP_AWAKE`. Both directions are safe to run again. To change keep-awake for a time, use `./runners-manage.sh --awake yes` or `--awake no`. It changes the power settings and also writes `KEEP_AWAKE` to `runner.conf`, so that a later setup run keeps the value.
 
+If keep-awake on or off stops before the end (for example, you cancel the `sudo` password prompt), the saved power settings can stay with no `caffeinate` LaunchDaemon. `runners-manage.sh` then shows `Keep-awake: off, but the power settings are changed`. Run `./runners-manage.sh --awake no` to restore the power settings, or `--awake yes` to finish keep-awake on. In the interactive mode, the keep-awake question then has no default: answer yes or no.
+
 ## Turning runners off and on
 
 Use `./runners-manage.sh` to change how many runners of each group run now, and to turn keep-awake on or off. For example, on a dev Mac that also hosts runners, turn some runners off during heavy work, and turn them on again later. The script needs no token, and it never registers or removes a runner on GitHub.
