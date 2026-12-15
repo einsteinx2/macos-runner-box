@@ -22,7 +22,7 @@ At the first run, the script asks for these settings and saves them in `runner.c
 | `RUNNER_PREFIX` | `air-m1-` | The runners are named `<prefix>1`, `<prefix>2`, and so on. The default is the host name of the Mac. |
 | `LABELS` | `self-hosted,macOS,ARM64,air-m1` | The labels of the runners, separated by commas. |
 
-git ignores `runner.conf`, so `git pull` updates the scripts and keeps the settings. Later runs use the saved settings and ask nothing. To change them, run `./setup-runner-mac.sh --reconfigure`: each question shows the saved value as its default. You can also edit `runner.conf` (one `KEY=value` line for each setting). If a value in the file is missing or not valid, the script asks for that value.
+git ignores `runner.conf`, so `git pull` updates the scripts and keeps the settings. Later runs use the saved settings and ask nothing. To change them, run `./setup-runner-mac.sh --reconfigure`: each question shows the saved value as its default. You can also edit `runner.conf` (one `KEY=value` line for each setting). If a value in the file is missing or not valid, the script asks for that value. So a run with no terminal (for example over `ssh` with no `-t`) needs a complete `runner.conf`; otherwise it stops with `No input for: ...`.
 
 The script reads the CPU type (Apple silicon or Intel) from the hardware and downloads the matching runner.
 
