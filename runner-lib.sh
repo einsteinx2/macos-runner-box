@@ -414,9 +414,18 @@ off_add() {
 
 # Remove the runner name $1 from the off file.
 off_remove() {
-  is_off "$1" || return 0
-  # grep -v returns 1 when no line is left; that is not an error here.
-  grep -vxF -- "$1" "$OFF_FILE" > "$OFF_FILE.tmp" || true
+  local rc=0
+  # Do not test with is_off first: it reads a grep error as "not in the file",
+  # and the error then passes with no message.
+  [ -f "$OFF_FILE" ] || return 0
+  # grep -v returns 1 when no line is left; that is not an error here. A real
+  # error (2) must not replace the off file with an empty one.
+  grep -vxF -- "$1" "$OFF_FILE" > "$OFF_FILE.tmp" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    rm -f "$OFF_FILE.tmp"
+    echo "Could not update $OFF_FILE" >&2
+    return 1
+  fi
   mv "$OFF_FILE.tmp" "$OFF_FILE"
 }
 
