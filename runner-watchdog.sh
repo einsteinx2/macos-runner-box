@@ -3,7 +3,9 @@
 #
 # Asks GitHub which of our self-hosted runners are "offline" and restarts their
 # launchd services. This catches the stuck state where Runner.Listener is alive
-# locally but has lost its session with GitHub.
+# locally but has lost its session with GitHub. A runner whose LaunchAgent is
+# not loaded (turned off with runners-manage.sh, or stopped with
+# runners-stop.sh) is skipped.
 #
 # Token: a fine-grained PAT stored in ~/.runner-watchdog/token (mode 600).
 #   Org runners:  Organization permissions -> "Self-hosted runners: Read-only"
@@ -49,13 +51,23 @@ uid=$(id -u)
 while read -r name status busy; do
   [ -n "$name" ] || continue
 
-  plist=$(ls "$HOME"/Library/LaunchAgents/actions.runner.*."$name".plist 2>/dev/null | head -1)
+  plist=""
+  for p in "$HOME"/Library/LaunchAgents/actions.runner.*."$name".plist; do
+    if [ -e "$p" ]; then plist=$p; break; fi
+  done
   if [ -z "$plist" ]; then
     log "$name: no LaunchAgent found, skipping"
     continue
   fi
   label=$(basename "$plist" .plist)
   strikes_file="$STATE/$name.strikes"
+
+  # A runner whose LaunchAgent is not loaded is off on purpose
+  # (runners-manage.sh or runners-stop.sh). Do not restart it.
+  if ! launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+    rm -f "$strikes_file"
+    continue
+  fi
 
   if [ "$status" = "online" ] || [ "$busy" = "true" ]; then
     rm -f "$strikes_file"
