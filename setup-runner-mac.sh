@@ -79,7 +79,12 @@ check_url() {
   VALID=$u
 }
 check_count() {
+  local digits
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  # Bash arithmetic overflows past 18 digits, and a huge number can wrap to a
+  # small one. Count the digits without the leading zeros, and refuse more than 9.
+  digits=${1#"${1%%[!0]*}"}
+  [ "${#digits}" -le 9 ] || return 1
   # Read the count as a decimal number. This rejects "00" and removes leading
   # zeros, so "seq 1 00" cannot count down to 0.
   VALID=$((10#$1))
