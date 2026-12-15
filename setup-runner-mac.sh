@@ -128,6 +128,8 @@ print(d.get("agentName", ""))
 # script with settings in the script itself set up.
 HOST_COUNT=0 HOST_URL="" HOST_PREFIX=""
 for i in $(host_runner_ids); do
+  # A directory with no runner in it is not a runner of the old layout.
+  has_runner "$i" || continue
   parse_runner_id "$i"
   if [ -z "$RID_GROUP" ] && [ "$RID_N" -gt "$HOST_COUNT" ]; then HOST_COUNT=$RID_N; fi
   if [ -n "$HOST_URL" ] || ! f=$(runner_config "$i"); then continue; fi
@@ -498,7 +500,14 @@ build_wanted
 # The runners on this host that no group wants: remove them.
 extras=()
 for id in $(host_runner_ids); do
-  is_wanted "$id" || extras+=("$id")
+  is_wanted "$id" && continue
+  # Remove only a runner install or a runner registration. A directory such as
+  # ~/actions-runner-backup-1 with other files in it is not ours to delete.
+  if ! has_runner "$id"; then
+    echo "Skipping $(runner_dir "$id"): it has no runner in it" >&2
+    continue
+  fi
+  extras+=("$id")
 done
 
 # The runners to register again: GitHub deleted them, their labels changed,

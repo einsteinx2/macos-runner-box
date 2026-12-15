@@ -58,6 +58,7 @@ Change the groups with `./setup-runner-mac.sh --reconfigure`, or edit the `GROUP
 - To add runners, the script asks for a registration token (or pass `REG_TOKEN=...`).
 - To remove runners, the script asks for a removal token (or pass `REMOVE_TOKEN=...`). This is not the registration token. Get it from the *Remove* dialog of a runner on GitHub. It is valid for one hour, and it removes all the extra runners. It must come from the URL that the runners are registered for.
 - The script refuses to remove a runner that is in the middle of a job. Wait for the job to finish, then run the script again.
+- The script removes only a directory `~/actions-runner-*` that holds a runner: `config.sh` or a runner registration. It skips another directory, for example a backup copy with other files, and prints a note.
 
 The script has no count argument any more. `./setup-runner-mac.sh 3` stops with a usage error. To turn runners off for a time, use [runners-manage.sh](#turning-runners-off-and-on).
 

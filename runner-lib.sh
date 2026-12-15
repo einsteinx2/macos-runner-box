@@ -362,6 +362,13 @@ runner_config() {
 # Return 0 if runner id $1 is registered on this host.
 is_configured() { runner_config "$1" >/dev/null; }
 
+# Return 0 if the directory of runner id $1 holds a runner install (config.sh)
+# or a runner registration. A directory such as ~/actions-runner-backup-1 has
+# a runner id as its suffix, but it can hold other files.
+has_runner() {
+  [ -f "$(runner_dir "$1")/config.sh" ] || is_configured "$1"
+}
+
 # Return 0 if runner id $1 executes a job. Runner.Worker only exists while a
 # runner executes a job. The pattern has no $HOME prefix, because the process
 # path differs from $HOME if $HOME holds a symlink.
