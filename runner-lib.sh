@@ -33,6 +33,54 @@ AWAKE_KEYS="sleep disksleep displaysleep standby autopoweroff hibernatemode powe
 REG_FILES=".runner .runner_migrated .credentials .credentials_migrated .credentials_rsaparams"
 # The labels that setup registered the runner with, written next to .runner.
 LABELS_FILE=".runner-box-labels"
+# The settings of the watchdog that the setup script copies from runner.conf.
+WATCHDOG_CONF="$STATE_DIR/watchdog.conf"
+# The re-registration daemon (runner-reregister.sh has the same paths). Only
+# root can read the directory of its token and its inventory, and the
+# directory of its state. install-daemon.sh installs it from the root-owned
+# clone REREGISTER_SRC; setup-runner-mac.sh only prints the commands.
+REREGISTER_SRC=/usr/local/src/macos-runner-box
+REREGISTER_LABEL=com.ben.runner-reregister
+REREGISTER_PLIST="/Library/LaunchDaemons/$REREGISTER_LABEL.plist"
+REREGISTER_DIR=/usr/local/etc/macos-runner-box
+REREGISTER_TOKEN_FILE="$REREGISTER_DIR/register-token"
+REREGISTER_INVENTORY="$REREGISTER_DIR/runners.conf"
+REREGISTER_STATE_DIR=/usr/local/var/macos-runner-box
+REREGISTER_BIN_DIR=/usr/local/libexec/macos-runner-box
+REREGISTER_BIN="$REREGISTER_BIN_DIR/runner-reregister.sh"
+REREGISTER_PKG_DIR="$REREGISTER_BIN_DIR/runner-pkg"
+REREGISTER_LOG_DIR=/Library/Logs/macos-runner-box
+REREGISTER_LOCK=/var/run/macos-runner-box-reregister.pid
+
+# The Python code that reads the pages of the GitHub runner list on stdin,
+# separated by the character 0x1e, and prints one line per runner: the ID and
+# the name, separated by a tab. It fails on a list that is not complete and
+# consistent: a partial list would make every runner look deleted.
+RUNNER_LIST_PY='
+import json, sys
+seen, total = {}, None
+for p in sys.stdin.read().split("\x1e"):
+    if not p.strip():
+        continue
+    d = json.loads(p)
+    if not isinstance(d, dict) or type(d.get("total_count")) is not int \
+            or not isinstance(d.get("runners"), list):
+        sys.exit("unexpected runner list")
+    if total is not None and d["total_count"] != total:
+        sys.exit("the runner count changed while reading the list")
+    total = d["total_count"]
+    for r in d["runners"]:
+        if not isinstance(r, dict) or type(r.get("id")) is not int \
+                or not isinstance(r.get("name"), str) or "\t" in r["name"] or "\n" in r["name"]:
+            sys.exit("unexpected runner entry")
+        if r["id"] in seen:
+            sys.exit("runner %d is twice in the list" % r["id"])
+        seen[r["id"]] = r["name"]
+if total is None or total != len(seen):
+    sys.exit("incomplete runner list")
+for i, n in seen.items():
+    print("%d\t%s" % (i, n))
+'
 
 # ---------------------------------------------------------------------------
 # Text helpers and checks
@@ -73,16 +121,18 @@ check_count() {
   [ "$VALID" -ge 1 ]
 }
 
-# The runner name prefix.
+# The runner name prefix. A runner name or a label that starts with "-"
+# reads as an option of config.sh, and the daemon refuses a name that starts
+# with "." or "-", so the first character is a letter, a digit or "_".
 check_prefix() {
-  local re='^[A-Za-z0-9._-]+$'
+  local re='^[A-Za-z0-9_][A-Za-z0-9._-]*$'
   [[ $1 =~ $re ]] || return 1
   VALID=$1
 }
 
 # A list of one or more labels, separated by commas. "a, b" becomes "a,b".
 check_labels() {
-  local v re='^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$'
+  local v re='^[A-Za-z0-9_][A-Za-z0-9._-]*(,[A-Za-z0-9_][A-Za-z0-9._-]*)*$'
   v=$(printf '%s' "$1" | sed 's/[[:space:]]*,[[:space:]]*/,/g')
   [[ $v =~ $re ]] || return 1
   VALID=$v
@@ -101,6 +151,14 @@ check_group_name() {
   local re='^[a-z][a-z0-9-]*$'
   [[ $1 =~ $re ]] || return 1
   VALID=$1
+}
+
+# A list of runner name prefixes, separated by commas, or empty.
+check_prefixes() {
+  local v re='^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$'
+  v=$(printf '%s' "$1" | sed 's/[[:space:]]*,[[:space:]]*/,/g')
+  if [ -n "$v" ] && ! [[ $v =~ $re ]]; then return 1; fi
+  VALID=$v
 }
 
 # yes or no, in any case, or y or n. The normal form is "yes" or "no".
@@ -149,6 +207,14 @@ norm_url() {
 # the case of the names, so compare them in lower case.
 same_url() { [ "$(norm_url "$1")" = "$(norm_url "$2")" ]; }
 
+# Print, in lower case, the name that GitHub gives to the runner with the ID
+# $1. GITHUB_LIST holds the runner list (ID, tab, name). Print nothing if
+# GitHub has no runner with that ID, or if $1 is not an ID.
+github_name_of() {
+  case "$1" in ''|*[!0-9]*) return 0 ;; esac
+  awk -F'\t' -v id="$1" '$1 == id { print tolower($2); exit }' <<< "$GITHUB_LIST"
+}
+
 # Print the label lists $1 and $2 as one list, without duplicates. Compare
 # the labels without case, as GitHub does. Each list can be empty.
 merge_labels() {
@@ -180,25 +246,34 @@ split_group() {
 }
 
 # Read the settings file $1 as data (KEY=value lines; never source it). Set
-# RUNNER_URL, RUNNER_PREFIX, LABELS and KEEP_AWAKE (empty if missing), and
+# RUNNER_URL, RUNNER_PREFIX, LABELS, KEEP_AWAKE, AUTO_REREGISTER,
+# ALLOWED_PREFIXES and ALERT_CMD (empty if missing), and
 # GROUP_LINES to the values of the GROUP lines, without checks. An old file
 # with RUNNER_COUNT=N and no GROUP line reads as one group with no name,
 # ":N:". Set CONF_OLD to 1 if the file has RUNNER_COUNT, so the caller
 # saves the file in the new form.
 load_config() {
-  local key value count=""
+  local line key value count=""
   RUNNER_URL="" RUNNER_PREFIX="" LABELS="" KEEP_AWAKE=""
+  AUTO_REREGISTER="" ALLOWED_PREFIXES="" ALERT_CMD=""
   GROUP_LINES=()
   CONF_OLD=0
   [ -f "$1" ] || return 0
-  while IFS='=' read -r key value || [ -n "$key" ]; do
-    key=$(trim "$key")
-    # Accept a value in quotes, as in KEY="value".
+  while IFS= read -r line || [ -n "$line" ]; do
+    # Split at the first "=". read with IFS='=' drops a "=" at the end of the value.
+    case "$line" in *=*) ;; *) continue ;; esac
+    key=$(trim "${line%%=*}")
+    value=${line#*=}
+    # Accept a value in quotes, as in KEY="value". ALERT_CMD is a shell
+    # command, so its quotes stay.
     value=$(trim "$value")
-    value=${value#[\"\']}
-    value=${value%[\"\']}
+    if [ "$key" != ALERT_CMD ]; then
+      value=${value#[\"\']}
+      value=${value%[\"\']}
+    fi
     case "$key" in
-      RUNNER_URL|RUNNER_PREFIX|LABELS|KEEP_AWAKE) printf -v "$key" '%s' "$value" ;;
+      RUNNER_URL|RUNNER_PREFIX|LABELS|KEEP_AWAKE|AUTO_REREGISTER|ALLOWED_PREFIXES|ALERT_CMD)
+        printf -v "$key" '%s' "$value" ;;
       RUNNER_COUNT) count=$value; CONF_OLD=1 ;;
       GROUP) GROUP_LINES+=("$value") ;;
     esac
@@ -267,6 +342,12 @@ save_config() {
     for i in "${!GROUP_NAMES[@]}"; do
       echo "GROUP=${GROUP_NAMES[i]}:${GROUP_COUNTS[i]}:${GROUP_LABELS[i]}"
     done
+    if [ -n "$AUTO_REREGISTER" ]; then echo "AUTO_REREGISTER=$AUTO_REREGISTER"; fi
+    echo "# The watchdog alerts on a runner on GitHub whose name starts with none of"
+    echo "# ALLOWED_PREFIXES (separated by commas). It runs ALERT_CMD with the message"
+    echo "# as its last argument. Empty: no check, or no command."
+    echo "ALLOWED_PREFIXES=$ALLOWED_PREFIXES"
+    echo "ALERT_CMD=$ALERT_CMD"
   } > "$1.tmp"
   mv "$1.tmp" "$1"
 }

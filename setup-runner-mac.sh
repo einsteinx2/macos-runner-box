@@ -66,9 +66,26 @@
 # file exists, the script uses it, and asks for a new token if GitHub rejects it.
 # The script also uses this token to find the runners that GitHub deleted.
 #
+# Allowlist (ALLOWED_PREFIXES, ALERT_CMD in runner.conf): the script copies
+# them to ~/.runner-watchdog/watchdog.conf. The watchdog then alerts on each
+# runner on GitHub whose name starts with none of the prefixes. Empty: off.
+#
+# Automatic re-registration (AUTO_REREGISTER=yes): a root LaunchDaemon
+# (runner-reregister.sh) registers a runner that GitHub deleted again, with
+# no user action. This script runs as the runner user, so it never installs
+# the daemon, never runs a file of this folder as root, and never sees the
+# token of the daemon. It prints the commands that install the daemon as
+# root from a root-owned clone (install-daemon.sh). With AUTO_REREGISTER=no,
+# it prints the command that removes the daemon. The first run and
+# --reconfigure ask for it. While the daemon is installed, the script holds
+# the lock of the daemon, so that the two never change the same runner at once.
+#
 # Put runner-lib.sh and runner-watchdog.sh next to this script.
 
 set -euo pipefail
+# Keep the tokens out of the environment of each child process. config.sh
+# gets the registration or removal token only in its own environment.
+export -n REG_TOKEN REMOVE_TOKEN WATCHDOG_TOKEN
 
 BIN_DIR="$HOME/bin"
 AGENTS="$HOME/Library/LaunchAgents"
@@ -151,7 +168,7 @@ check_setting() {
     RUNNER_URL)    check_url "$2" ;;
     RUNNER_PREFIX) check_prefix "$2" ;;
     LABELS)        check_labels "$2" ;;
-    KEEP_AWAKE)    check_yes_no "$2" ;;
+    KEEP_AWAKE|AUTO_REREGISTER) check_yes_no "$2" ;;
   esac
 }
 
@@ -170,6 +187,7 @@ default_setting() {
       label=${RUNNER_PREFIX%[-_.]}
       echo "self-hosted,macOS,$ARCH_LABEL${label:+,$label}" ;;
     KEEP_AWAKE) echo yes ;;
+    AUTO_REREGISTER) echo no ;;
   esac
 }
 
@@ -183,14 +201,18 @@ ask_setting() {
       check=check_url ;;
     RUNNER_PREFIX)
       text="Runner name prefix (the runners are <prefix>1, ... or <prefix><group>-1, ...)"
-      hint="Use only letters, digits, '.', '_' and '-'."
+      hint="Start with a letter, a digit or '_'. Then use only letters, digits, '.', '_' and '-'."
       check=check_prefix ;;
     LABELS)
       text="Labels for all runners, separated by commas"
-      hint="Separate the labels with commas. Use only letters, digits, '.', '_' and '-' in a label."
+      hint="Separate the labels with commas. Start a label with a letter, a digit or '_', then use only letters, digits, '.', '_' and '-'."
       check=check_labels ;;
     KEEP_AWAKE)
       text="Keep the Mac awake, also with the lid closed? (yes/no)"
+      hint="Enter yes or no."
+      check=check_yes_no ;;
+    AUTO_REREGISTER)
+      text="Register a runner that GitHub deleted again, with a root daemon and a separate token? An administrator installs it. (yes/no)"
       hint="Enter yes or no."
       check=check_yes_no ;;
   esac
@@ -256,7 +278,7 @@ ask_groups() {
     ask a_count GROUP "  Number of runners in the group" "Enter a whole number, 1 or more." \
       check_count "$def_count"
     ask a_labels GROUP "  Labels for only these runners, separated by commas (- = none)" \
-      "Separate the labels with commas. Use only letters, digits, '.', '_' and '-' in a label. Or enter - for none." \
+      "Separate the labels with commas. Start a label with a letter, a digit or '_', then use only letters, digits, '.', '_' and '-'. Or enter - for none." \
       check_group_labels "$def_labels"
     GROUP_NAMES+=("$a_name")
     GROUP_COUNTS+=("$a_count")
@@ -300,6 +322,16 @@ elif [ "$reconfigure" = 1 ]; then
   asked=1
 fi
 settle_setting KEEP_AWAKE
+# With no AUTO_REREGISTER line, a run that asks nothing else keeps asking
+# nothing, and the script does not change the daemon.
+if [ -n "$AUTO_REREGISTER" ] || [ "$asked" = 1 ] || [ "$reconfigure" = 1 ]; then
+  settle_setting AUTO_REREGISTER
+fi
+if ! check_prefixes "$ALLOWED_PREFIXES"; then
+  echo "runner.conf has a bad value: ALLOWED_PREFIXES=$ALLOWED_PREFIXES (use prefixes separated by commas)" >&2
+  exit 1
+fi
+ALLOWED_PREFIXES=$VALID
 
 # Save after a question, and save an old file (RUNNER_COUNT) in the new form.
 if [ "$asked" = 1 ] || [ "$CONF_OLD" = 1 ]; then
@@ -313,6 +345,14 @@ done
 for g in "${!GROUP_NAMES[@]}"; do
   echo "  GROUP=${GROUP_NAMES[g]}:${GROUP_COUNTS[g]}:${GROUP_LABELS[g]}"
 done
+for key in AUTO_REREGISTER ALLOWED_PREFIXES ALERT_CMD; do
+  if [ -n "${!key}" ]; then echo "  $key=${!key}"; fi
+done
+if [ -n "${REREGISTER_TOKEN:-}" ]; then
+  unset REREGISTER_TOKEN
+  echo "Warning: the script ignores REREGISTER_TOKEN. A process of the runner user must never hold that token." >&2
+  echo "  Revoke that token on GitHub. install-daemon.sh asks for a new one as root." >&2
+fi
 
 # The API path of the runners: orgs/ORG or repos/OWNER/REPO.
 path=${RUNNER_URL#https://github.com/}
@@ -351,12 +391,43 @@ prompt_secret() {
   printf -v "$1" '%s' "$value"
 }
 
+# Return 0 if launchd has the re-registration daemon loaded. launchctl print
+# of a system service needs no root.
+reregister_loaded() {
+  launchctl print "system/$REREGISTER_LABEL" >/dev/null 2>&1
+}
+
+# Take the lock of the re-registration daemon for the run of this script.
+# The daemon skips its runs while this script runs. Wait for a run of the
+# daemon to finish.
+DAEMON_LOCKED=0
+take_daemon_lock() {
+  local i
+  for ((i = 0; i < 120; i++)); do
+    if sudo shlock -f "$REREGISTER_LOCK" -p $$; then
+      DAEMON_LOCKED=1
+      return 0
+    fi
+    if [ "$i" = 0 ]; then echo "Waiting for a run of the re-registration daemon to finish..."; fi
+    sleep 5
+  done
+  echo "The re-registration daemon still runs after 10 minutes. Run this script again later." >&2
+  exit 1
+}
+# shlock also removes a lock whose process is gone, so a failed removal is no problem.
+trap '[ "$DAEMON_LOCKED" = 0 ] || sudo -n rm -f "$REREGISTER_LOCK" 2>/dev/null || true' EXIT
+
 if [ "$KEEP_AWAKE" = yes ]; then
   echo "== Power: never sleep, even with the lid closed =="
   keep_awake_on
 else
   echo "== Power: normal sleep (KEEP_AWAKE=no) =="
   keep_awake_off
+fi
+
+# Take the lock before the script reads which runners GitHub has.
+if [ -e "$REREGISTER_PLIST" ] || reregister_loaded; then
+  take_daemon_lock
 fi
 
 echo "== Watchdog token =="
@@ -371,33 +442,39 @@ elif [ ! -s "$TOKEN_DIR/token" ]; then
 fi
 chmod 600 "$TOKEN_DIR/token"
 
-# Set GITHUB_IDS to the IDs of all the runners in SCOPE, one per line, and
-# API_CODE to the HTTP status of the last request. Return 1 if a request fails.
+# Set GITHUB_IDS to the IDs of all the runners in SCOPE and GITHUB_NAMES to
+# their names in lower case, one per line, GITHUB_LIST to both (ID, tab,
+# name), and API_CODE to the HTTP status of the last request. Return 1 if a
+# request fails, or if the list is not complete and consistent (API_CODE is
+# then parse, too-many or incomplete).
 fetch_runner_ids() {
-  local page=1 resp out total
-  GITHUB_IDS=""
+  local page=1 resp pages="" total out
+  GITHUB_IDS="" GITHUB_NAMES="" GITHUB_LIST=""
   while :; do
-    resp=$(curl -sS --max-time 20 -w '\n%{http_code}' \
-      -H "Authorization: Bearer $(tr -d '[:space:]' < "$TOKEN_DIR/token")" \
+    # curl reads the header from stdin, so the token is not on its command line.
+    resp=$(printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '[:space:]' < "$TOKEN_DIR/token")" \
+      | curl -sS --max-time 20 -K - -w '\n%{http_code}' \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: 2022-11-28" \
       "https://api.github.com/$SCOPE/actions/runners?per_page=100&page=$page" 2>/dev/null) \
       || { API_CODE=000; return 1; }
     API_CODE=${resp##*$'\n'}
     [ "$API_CODE" = 200 ] || return 1
-    # The first line is total_count. The other lines are the runner IDs.
-    out=$(printf '%s' "${resp%$'\n'*}" | python3 -c '
+    pages+="${resp%$'\n'*}"$'\x1e'
+    total=$(printf '%s' "${resp%$'\n'*}" | python3 -c '
 import json, sys
-d = json.load(sys.stdin)
-print(d.get("total_count", 0))
-for r in d.get("runners", []):
-    print(r["id"])
-') || { API_CODE=parse; return 1; }
-    total=$(printf '%s\n' "$out" | head -1)
-    GITHUB_IDS+="$(printf '%s\n' "$out" | tail -n +2)"$'\n'
-    [ $((page * 100)) -ge "$total" ] && return 0
+t = json.load(sys.stdin)["total_count"]
+assert type(t) is int
+print(t)') || { API_CODE=parse; return 1; }
+    [ $((page * 100)) -ge "$total" ] && break
+    [ "$page" -lt 50 ] || { API_CODE=too-many; return 1; }
     page=$((page + 1))
   done
+  out=$(printf '%s' "$pages" | python3 -c "$RUNNER_LIST_PY" 2>&1) \
+    || { API_CODE=incomplete; echo "$out" >&2; return 1; }
+  GITHUB_LIST=$out
+  GITHUB_IDS=$(printf '%s\n' "$out" | cut -f1)
+  GITHUB_NAMES=$(printf '%s\n' "$out" | cut -f2- | tr '[:upper:]' '[:lower:]')
 }
 
 # A fine-grained PAT expires. If GitHub rejects the stored token, ask for a new one.
@@ -407,19 +484,21 @@ if ! fetch_runner_ids && { [ "$API_CODE" = 401 ] || [ "$API_CODE" = 403 ]; }; th
   printf '%s\n' "$WATCHDOG_TOKEN" > "$TOKEN_DIR/token"
   fetch_runner_ids || true
 fi
-if [ "$API_CODE" != "200" ]; then
-  echo "Token check failed: HTTP $API_CODE for $SCOPE/actions/runners (000 = GitHub unreachable, 401/403 = bad token, 404 = wrong SCOPE or missing permission)"
-  exit 1
-fi
+case "$API_CODE" in
+  200) ;;
+  parse|incomplete) echo "The runner list of GitHub for $SCOPE is not complete or not valid. Run the script again later."; exit 1 ;;
+  too-many) echo "GitHub has more than 5000 runners in $SCOPE; the script cannot read them all."; exit 1 ;;
+  *) echo "Token check failed: HTTP $API_CODE for $SCOPE/actions/runners (000 = GitHub unreachable, 401/403 = bad token, 404 = wrong SCOPE or missing permission)"; exit 1 ;;
+esac
 
 # GitHub deletes a runner that stays offline for too long. The runner
 # directory still holds the old registration, so the script cannot skip it.
 # Return 0 if runner id $1 is configured here but GitHub has no runner with
-# its ID. Set REG_URL to the URL that the runner is registered for (empty if
-# unknown).
+# its ID. Set REG_ID to the ID and REG_URL to the URL of its registration
+# (empty if unknown).
 is_deleted_on_github() {
   local runner_file reg id
-  REG_URL=""
+  REG_ID="" REG_URL=""
   runner_file=$(runner_config "$1") || return 1
   # The runner writes .runner with a UTF-8 BOM. If the file is unreadable,
   # keep the runner: a false "deleted" would clear a good registration.
@@ -430,6 +509,8 @@ print(d["agentId"])
 print(d.get("gitHubUrl", ""))
 ' "$runner_file" 2>/dev/null) || return 1
   id=$(printf '%s\n' "$reg" | head -1)
+  case "$id" in ''|*[!0-9]*) return 1 ;; esac
+  REG_ID=$id
   REG_URL=$(printf '%s\n' "$reg" | tail -n +2)
   # GITHUB_IDS holds only the runners of RUNNER_URL. A runner that is
   # registered for another URL is not in it, but GitHub did not delete it.
@@ -511,8 +592,10 @@ for id in $(host_runner_ids); do
 done
 
 # The runners to register again: GitHub deleted them, their labels changed,
-# or --reregister. A runner of another URL keeps its registration.
-rereg=() unknown=() other_url=()
+# or --reregister. A runner of another URL keeps its registration. Only a
+# runner in "replace" still has its registration on GitHub: config.sh gets
+# --replace for it and for no other runner.
+rereg=() replace=() unknown=() other_url=() not_ours=()
 for k in "${!WANTED_IDS[@]}"; do
   id=${WANTED_IDS[k]}
   is_configured "$id" || continue
@@ -536,12 +619,17 @@ for k in "${!WANTED_IDS[@]}"; do
   fi
   if [ -n "$REG_URL" ] && ! same_url "$REG_URL" "$RUNNER_URL"; then
     other_url+=("$id")
+  elif [ "$(github_name_of "$REG_ID")" != "$(lower "$name")" ]; then
+    # --replace takes the name on GitHub. Take it only from the runner that
+    # this directory registered: after a new prefix, or with a registration
+    # that is not readable, the name can belong to another host's runner.
+    not_ours+=("$name")
   elif [ "$reregister" = 1 ]; then
     echo "$name: registering it again (--reregister)"
-    rereg+=("$id")
+    rereg+=("$id") replace+=("$id")
   else
     echo "$name: the labels changed to $labels — registering it again"
-    rereg+=("$id")
+    rereg+=("$id") replace+=("$id")
   fi
 done
 if [ "${#unknown[@]}" -gt 0 ]; then
@@ -578,6 +666,35 @@ for id in "${WANTED_IDS[@]}"; do
   is_configured "$id" || need_token=1
 done
 
+# Return 0 if runner id $1 is in "replace".
+in_replace() {
+  local r
+  for r in ${replace[@]+"${replace[@]}"}; do [ "$r" = "$1" ] && return 0; done
+  return 1
+}
+
+# A runner that the script registers with no --replace needs a free name. A
+# runner with the name on GitHub can be another host's runner: never take it.
+taken=()
+for id in "${WANTED_IDS[@]}"; do
+  if is_configured "$id"; then
+    case " ${rereg[*]-} " in *" $id "*) ;; *) continue ;; esac
+    in_replace "$id" && continue
+  fi
+  name=$(runner_name "$id")
+  if grep -qxF -- "$(lower "$name")" <<< "$GITHUB_NAMES"; then taken+=("$name"); fi
+done
+if [ "${#not_ours[@]}" -gt 0 ]; then
+  echo "The registration on this Mac of these runners has another name on GitHub, or is not readable: ${not_ours[*]}" >&2
+  echo "  The script does not replace a runner on GitHub that it cannot match to this Mac. Check the runners on GitHub." >&2
+  exit 1
+fi
+if [ "${#taken[@]}" -gt 0 ]; then
+  echo "GitHub has a runner with the name of these runners already: ${taken[*]}" >&2
+  echo "  If it is a leftover of this Mac, remove it on GitHub (Settings > Actions > Runners), then run this script again." >&2
+  exit 1
+fi
+
 # Ask for the tokens before the first change, so that a missing token
 # changes nothing. The tokens stay in memory only.
 if [ "$need_remove_token" = 1 ] && [ -z "${REMOVE_TOKEN:-}" ]; then
@@ -592,8 +709,19 @@ VER=$(curl -fsSI https://github.com/actions/runner/releases/latest \
   | awk -F'/tag/v' 'tolower($0) ~ /^location:/ {print $2}' | tr -d '\r\n')
 [ -n "$VER" ] || { echo "Could not determine runner version"; exit 1; }
 TARBALL="/tmp/actions-runner-$ARCH-$VER.tar.gz"
+# The release notes give the SHA-256 of each package (unauthenticated API).
+SHA=$(curl -fsS --max-time 20 "https://api.github.com/repos/actions/runner/releases/tags/v$VER" \
+  | python3 -c '
+import json, re, sys
+a = sys.argv[1]
+m = re.search(r"<!-- BEGIN SHA %s -->([0-9a-f]{64})<!-- END SHA %s -->" % (a, a),
+              json.load(sys.stdin).get("body") or "")
+print(m.group(1) if m else "")
+' "$ARCH") || SHA=""
+[ -n "$SHA" ] || { echo "Could not get the SHA-256 of the runner package v$VER"; exit 1; }
+sha_ok() { [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$SHA" ]; }
 # A download cut off by an earlier run leaves a truncated cache; discard it.
-if [ -f "$TARBALL" ] && ! gzip -t "$TARBALL" 2>/dev/null; then
+if [ -f "$TARBALL" ] && ! sha_ok "$TARBALL"; then
   echo "Cached $TARBALL is corrupt — downloading again"
   rm -f "$TARBALL"
 fi
@@ -601,7 +729,7 @@ if [ ! -f "$TARBALL" ]; then
   # Download to a temporary name so an interrupted transfer never becomes the cache.
   curl -fsSL -o "$TARBALL.part" \
     "https://github.com/actions/runner/releases/download/v$VER/actions-runner-$ARCH-$VER.tar.gz"
-  gzip -t "$TARBALL.part" || { echo "Downloaded runner tarball is corrupt"; rm -f "$TARBALL.part"; exit 1; }
+  sha_ok "$TARBALL.part" || { echo "The SHA-256 of the downloaded runner package is wrong"; rm -f "$TARBALL.part"; exit 1; }
   mv "$TARBALL.part" "$TARBALL"
 fi
 
@@ -614,7 +742,8 @@ for id in ${extras[@]+"${extras[@]}"}; do
   if is_configured "$id" && ! is_deleted_on_github "$id"; then remove=1; fi
   uninstall_service "$id"
   if [ "$remove" = 1 ]; then
-    (cd "$dir" && ./config.sh remove --token "$REMOVE_TOKEN")
+    # The runner reads the token from its environment, not from its command line.
+    (cd "$dir" && ACTIONS_RUNNER_INPUT_TOKEN=$REMOVE_TOKEN ./config.sh remove)
   fi
   rm -rf "$dir"
   rm -f "$STATE_DIR/$name.strikes"
@@ -635,11 +764,13 @@ for k in "${!WANTED_IDS[@]}"; do
   dir=$(runner_dir "$id")
   off=0
   if is_off "$name"; then off=1; off_names+=("$name"); fi
-  # svc.sh install writes .service. A configured runner with no .service is
-  # registered but has no LaunchAgent, because an earlier run failed after config.sh.
-  configured=0
+  # svc.sh install writes .service. A configured runner with no .service, or
+  # with a .service whose plist is gone, is registered but has no LaunchAgent:
+  # an earlier run failed after config.sh, or the plist was removed.
+  configured=0 has_service=0
   if is_configured "$id"; then configured=1; fi
-  if [ "$configured" = 1 ] && [ -f "$dir/.service" ]; then
+  if plist=$(runner_plist "$id") && [ -f "$plist" ]; then has_service=1; fi
+  if [ "$configured" = 1 ] && [ "$has_service" = 1 ]; then
     echo "$name already configured in $dir — skipping"
     # runners-manage.sh disabled it already. Disable it again, in case.
     if [ "$off" = 1 ]; then
@@ -654,13 +785,18 @@ for k in "${!WANTED_IDS[@]}"; do
     tar xzf "$TARBALL" -C "$dir"
   fi
   labels=$(group_runner_labels "${WANTED_GROUPS[k]}")
+  replace_arg=()
+  if in_replace "$id"; then replace_arg=(--replace); fi
   (
     cd "$dir"
     if [ "$configured" = 0 ]; then
-      ./config.sh --url "$RUNNER_URL" --token "$REG_TOKEN" --name "$name" \
-        --labels "$labels" --unattended --replace
+      # The runner reads the token from its environment, not from its command line.
+      ACTIONS_RUNNER_INPUT_TOKEN=$REG_TOKEN ./config.sh --url "$RUNNER_URL" --name "$name" \
+        --labels "$labels" --unattended ${replace_arg[@]+"${replace_arg[@]}"}
       printf '%s\n' "$labels" > "$LABELS_FILE"
     fi
+    # A .service with no plist: svc.sh install writes both again.
+    rm -f .service
     ./svc.sh install    # creates ~/Library/LaunchAgents/actions.runner.<scope>.<name>.plist with KeepAlive
   )
   if [ "$off" = 1 ]; then
@@ -696,8 +832,41 @@ cat > "$AGENTS/com.ben.runner-watchdog.plist" <<EOF
 </dict>
 </plist>
 EOF
+# The watchdog reads its settings as data from this file.
+printf 'ALLOWED_PREFIXES=%s\nALERT_CMD=%s\n' "$ALLOWED_PREFIXES" "$ALERT_CMD" > "$WATCHDOG_CONF.tmp"
+mv "$WATCHDOG_CONF.tmp" "$WATCHDOG_CONF"
 launchctl bootout "gui/$(id -u)/com.ben.runner-watchdog" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$AGENTS/com.ben.runner-watchdog.plist"
+
+# The daemon runs root code. This script runs as the runner user, so it only
+# prints the commands: an administrator runs them, with the commit that they
+# checked.
+print_daemon_steps() {
+  echo "  Run these commands in a terminal of an administrator account"
+  echo "  (the first time: sudo -H /usr/bin/git clone <URL of this repo> $REREGISTER_SRC):"
+  echo "    sudo -H /usr/bin/git -C $REREGISTER_SRC fetch"
+  echo "    sudo -H /usr/bin/git -C $REREGISTER_SRC log --oneline -5 origin/HEAD"
+  echo "    sudo -H /usr/bin/git -C $REREGISTER_SRC checkout --detach <the commit that you checked>"
+  echo "    sudo -H $REREGISTER_SRC/install-daemon.sh $(id -un) $CONFIG"
+}
+
+case "$AUTO_REREGISTER" in
+  yes)
+    echo "== Re-registration daemon =="
+    if reregister_loaded; then
+      echo "  The daemon runs. After a change of the URL, the prefix, the labels or the groups, install it again."
+    else
+      echo "  The daemon is not installed."
+    fi
+    print_daemon_steps ;;
+  no)
+    if [ -e "$REREGISTER_PLIST" ] || reregister_loaded; then
+      echo "== Re-registration daemon =="
+      echo "  AUTO_REREGISTER=no, but the daemon is installed. To remove it and its token:"
+      echo "    sudo -H $REREGISTER_SRC/install-daemon.sh --remove"
+      echo "  Then revoke the token on GitHub."
+    fi ;;
+esac
 
 echo
 if [ "${#off_names[@]}" -gt 0 ]; then

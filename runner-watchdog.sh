@@ -7,6 +7,13 @@
 # not loaded (turned off with runners-manage.sh, or stopped with
 # runners-stop.sh) is skipped.
 #
+# Allowlist: if ~/.runner-watchdog/watchdog.conf sets ALLOWED_PREFIXES (runner
+# name prefixes, separated by commas), the watchdog alerts once on each runner
+# on GitHub whose name starts with none of them. It logs the alert and runs
+# ALERT_CMD (a shell command) with the message as its last argument. The
+# names that it alerted on are in ~/.runner-watchdog/alerted. setup-runner-mac.sh
+# writes watchdog.conf from runner.conf.
+#
 # Token: a fine-grained PAT stored in ~/.runner-watchdog/token (mode 600).
 #   Org runners:  Organization permissions -> "Self-hosted runners: Read-only"
 #   Repo runners: Repository permissions   -> "Administration: Read-only"
@@ -23,91 +30,178 @@ STRIKES=2                  # consecutive offline checks before restarting
 
 STATE="$HOME/.runner-watchdog"
 TOKEN_FILE="$STATE/token"
+CONF_FILE="$STATE/watchdog.conf"
+ALERTED_FILE="$STATE/alerted"
 LOG="$HOME/Library/Logs/runner-watchdog.log"
-mkdir -p "$STATE" "$(dirname "$LOG")"
+REREGISTER_PLIST=/Library/LaunchDaemons/com.ben.runner-reregister.plist
+ALLOWED_PREFIXES=""
+ALERT_CMD=""
+
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
-[ -r "$TOKEN_FILE" ] || { log "no token at $TOKEN_FILE"; exit 1; }
-TOKEN=$(tr -d '[:space:]' < "$TOKEN_FILE")
+# Read ALLOWED_PREFIXES and ALERT_CMD from the file $1 (KEY=value lines).
+# The file is data: never source it.
+read_conf() {
+  local line
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "${line%%=*}" in
+      ALLOWED_PREFIXES) ALLOWED_PREFIXES=${line#*=} ;;
+      ALERT_CMD)        ALERT_CMD=${line#*=} ;;
+    esac
+  done < "$1"
+}
 
-# One page of 100 is plenty for a handful of runners.
-resp=$(curl -sS --max-time 20 -w '\n%{http_code}' \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Accept: application/vnd.github+json" \
-  -H "X-GitHub-Api-Version: 2022-11-28" \
-  "https://api.github.com/$SCOPE/actions/runners?per_page=100" 2>/dev/null) \
-  || { log "GitHub API unreachable; skipping this check"; exit 0; }
-
-code=${resp##*$'\n'}
-body=${resp%$'\n'*}
-if [ "$code" != "200" ]; then
-  # 401/403 = bad or expired token; 404 = wrong SCOPE or token lacks permission.
-  log "GitHub API returned HTTP $code; skipping (check token/SCOPE)"
-  exit 0
-fi
-
-uid=$(id -u)
-
-while read -r name status busy; do
-  [ -n "$name" ] || continue
-
-  plist=""
-  for p in "$HOME"/Library/LaunchAgents/actions.runner.*."$name".plist; do
-    if [ -e "$p" ]; then plist=$p; break; fi
-  done
-  if [ -z "$plist" ]; then
-    log "$name: no LaunchAgent found, skipping"
-    continue
-  fi
-  label=$(basename "$plist" .plist)
-  strikes_file="$STATE/$name.strikes"
-
-  # A runner whose LaunchAgent is not loaded is off on purpose
-  # (runners-manage.sh or runners-stop.sh). Do not restart it.
-  if ! launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
-    rm -f "$strikes_file"
-    continue
-  fi
-
-  if [ "$status" = "online" ] || [ "$busy" = "true" ]; then
-    rm -f "$strikes_file"
-    continue
-  fi
-
-  n=$(( $(cat "$strikes_file" 2>/dev/null || echo 0) + 1 ))
-  echo "$n" > "$strikes_file"
-  if [ "$n" -lt "$STRIKES" ]; then
-    log "$name: offline (strike $n/$STRIKES)"
-    continue
-  fi
-
-  log "$name: offline for $n consecutive checks, restarting $label"
-  if launchctl kickstart -k "gui/$uid/$label"; then
-    rm -f "$strikes_file"
-  else
-    log "$name: kickstart failed (rc=$?) — is the service bootstrapped?"
-  fi
-done < <(printf '%s' "$body" | python3 -c '
+# Get all the runners of SCOPE. Set PAGES to the pages of the API response,
+# separated by the character 0x1e (JSON never holds it unescaped), and
+# API_CODE to the HTTP status of the last request. Return 1 if a request fails.
+fetch_pages() {
+  local page=1 resp body total
+  PAGES=""
+  while :; do
+    # curl reads the header from stdin, so the token is not on its command line.
+    resp=$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
+      | curl -sS --max-time 20 -K - -w '\n%{http_code}' \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        "https://api.github.com/$SCOPE/actions/runners?per_page=100&page=$page" 2>/dev/null) \
+      || { API_CODE=000; return 1; }
+    API_CODE=${resp##*$'\n'}
+    [ "$API_CODE" = 200 ] || return 1
+    body=${resp%$'\n'*}
+    PAGES+="$body"$'\x1e'
+    total=$(printf '%s' "$body" | python3 -c '
 import json, sys
+t = json.load(sys.stdin)["total_count"]
+assert type(t) is int
+print(t)') || { API_CODE=parse; return 1; }
+    if [ $((page * 100)) -ge "$total" ]; then break; fi
+    # A list cut off at the limit would drop the alert state of the other runners.
+    if [ "$page" -ge 50 ]; then API_CODE=too-many; return 1; fi
+    page=$((page + 1))
+  done
+}
+
+# Read the pages of fetch_pages on stdin. Print one JSON object with all the
+# runners: {"total_count": N, "runners": [...], "complete": true|false}.
+# A runner that two pages hold (the list changed between the requests) is in
+# it once. "complete" is false if the list misses runners or the count
+# changed. Fail if the pages are not valid, or if one ID has two names.
+merge_pages() {
+  python3 -c '
+import json, sys
+by_id, total, complete = {}, None, True
+for p in sys.stdin.read().split("\x1e"):
+    if not p.strip():
+        continue
+    d = json.loads(p)
+    if not isinstance(d, dict) or type(d.get("total_count")) is not int \
+            or not isinstance(d.get("runners"), list):
+        sys.exit("unexpected runner list")
+    if total is not None and d["total_count"] != total:
+        complete = False
+    total = d["total_count"]
+    for r in d["runners"]:
+        if not isinstance(r, dict) or type(r.get("id")) is not int \
+                or not isinstance(r.get("name"), str):
+            sys.exit("unexpected runner entry")
+        old = by_id.get(r["id"])
+        if old is not None and old["name"] != r["name"]:
+            sys.exit("runner %d has two names" % r["id"])
+        by_id[r["id"]] = r
+if total is None or total != len(by_id):
+    complete = False
+print(json.dumps({"total_count": total or 0, "runners": list(by_id.values()),
+                  "complete": complete}))
+'
+}
+
+# Read the merged runner list on stdin. Print the name of each runner whose
+# name starts with none of the prefixes in $1 (separated by commas). Print
+# nothing if $1 is empty.
+unknown_runners() {
+  python3 -c '
+import json, sys
+prefixes = [p.strip() for p in sys.argv[1].split(",") if p.strip()]
+if not prefixes:
+    sys.exit()
+for r in json.load(sys.stdin).get("runners", []):
+    if not any(r["name"].startswith(p) for p in prefixes):
+        print(r["name"])
+' "$1"
+}
+
+# Read the merged runner list on stdin. Print one line for each runner whose
+# name starts with PREFIX: the name, the status (online or offline) and busy
+# (true or false), separated by tabs. Skip a runner with another name form or
+# another value: a name with a space would else shift the fields.
+runner_states() {
+  python3 -c '
+import json, re, sys
 prefix = sys.argv[1]
 for r in json.load(sys.stdin).get("runners", []):
-    if r["name"].startswith(prefix):
-        print(r["name"], r["status"], str(r["busy"]).lower())
-' "$PREFIX")
+    name, status, busy = r.get("name"), r.get("status"), r.get("busy")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        continue
+    if status not in ("online", "offline") or type(busy) is not bool:
+        continue
+    if name.startswith(prefix):
+        print("%s\t%s\t%s" % (name, status, str(busy).lower()))
+' "$PREFIX"
+}
 
-# GitHub deletes a runner that stays offline for too long. A restart cannot
-# fix that, so log each local runner whose ID is not on GitHub. Skip the check
-# if GitHub has more runners than this one page holds.
-while read -r name; do
-  log "$name: not registered on GitHub (deleted?); run setup-runner-mac.sh again to register it"
-done < <(printf '%s' "$body" | python3 -c '
+# Run ALERT_CMD with the message $1 as its last argument. The command gets no
+# stdin, so it cannot read the names of the other runners.
+run_alert() {
+  /bin/bash -c "$ALERT_CMD"' "$1"' runner-watchdog "$1" < /dev/null
+}
+
+# Alert once on each unknown runner name in $1 (one per line). ALERTED_FILE
+# holds a line "SCOPE<tab>name" for each name it alerted on. Keep in it only
+# the names that are still unknown in this SCOPE, so that a name that comes
+# back, or a name in a new SCOPE, gets a new alert.
+alert_unknown() {
+  local name msg keep=""
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ -f "$ALERTED_FILE" ] && grep -qxF -- "$SCOPE"$'\t'"$name" "$ALERTED_FILE"; then
+      keep+="$SCOPE"$'\t'"$name"$'\n'
+      continue
+    fi
+    msg="Unknown self-hosted runner on GitHub ($SCOPE): $name"
+    log "ALERT: $msg"
+    if [ -z "$ALERT_CMD" ]; then
+      keep+="$SCOPE"$'\t'"$name"$'\n'
+    elif run_alert "$msg" >> "$LOG" 2>&1; then
+      keep+="$SCOPE"$'\t'"$name"$'\n'
+    else
+      # Not remembered, so the next check tries the alert again.
+      log "ALERT_CMD failed for $name"
+    fi
+  done <<< "$1"
+  printf '%s' "$keep" > "$ALERTED_FILE.tmp" && mv "$ALERTED_FILE.tmp" "$ALERTED_FILE"
+}
+
+# Read the merged runner list on stdin. Print the name of each runner on this
+# host (a directory ~/actions-runner-*) of SCOPE and PREFIX whose ID is not
+# on GitHub. A runner of another org or repo is not in the list of SCOPE, but
+# GitHub did not delete it.
+deleted_runners() {
+  python3 -c '
 import glob, json, os, sys
+home, scope, prefix = sys.argv[1:4]
 d = json.load(sys.stdin)
-runners = d.get("runners", [])
-if d.get("total_count", 0) > len(runners):
+if not d.get("complete"):
     sys.exit()
-ids = {r["id"] for r in runners}
-for rdir in sorted(glob.glob(os.path.expanduser("~/actions-runner-*"))):
+ids = {r["id"] for r in d["runners"]}
+path = scope.split("/", 1)[1] if "/" in scope else scope
+url = "https://github.com/" + path.lower()
+
+def norm(u):
+    u = u.strip().lower().rstrip("/")
+    return u[:-4] if u.endswith(".git") else u
+
+for rdir in sorted(glob.glob(os.path.join(home, "actions-runner-*"))):
     # Newer runners also write .runner_migrated; use it if .runner is missing.
     f = next((os.path.join(rdir, n) for n in (".runner", ".runner_migrated")
               if os.path.isfile(os.path.join(rdir, n))), None)
@@ -117,7 +211,98 @@ for rdir in sorted(glob.glob(os.path.expanduser("~/actions-runner-*"))):
         r = json.load(open(f, encoding="utf-8-sig"))
     except Exception:
         continue
+    name = r.get("agentName")
     # A .runner without agentId is not a registration to check.
-    if "agentId" in r and r["agentId"] not in ids:
-        print(r.get("agentName", f))
-')
+    if "agentId" not in r or not isinstance(name, str) or not name.startswith(prefix):
+        continue
+    if norm(str(r.get("gitHubUrl", ""))) != url:
+        continue
+    if r["agentId"] not in ids:
+        print(name)
+' "$HOME" "$SCOPE" "$PREFIX"
+}
+
+main() {
+  local body complete uid name status busy p plist label strikes_file n hint
+  mkdir -p "$STATE" "$(dirname "$LOG")"
+  [ -r "$TOKEN_FILE" ] || { log "no token at $TOKEN_FILE"; exit 1; }
+  TOKEN=$(tr -d '[:space:]' < "$TOKEN_FILE")
+  read_conf "$CONF_FILE"
+
+  if ! fetch_pages; then
+    case "$API_CODE" in
+      000) log "GitHub API unreachable; skipping this check" ;;
+      too-many) log "more than 5000 runners in $SCOPE; the watchdog cannot read them all; skipping" ;;
+      parse) log "unexpected answer of the GitHub API; skipping" ;;
+      # 401/403 = bad or expired token; 404 = wrong SCOPE or token lacks permission.
+      *) log "GitHub API returned HTTP $API_CODE; skipping (check token/SCOPE)" ;;
+    esac
+    exit 0
+  fi
+  body=$(printf '%s' "$PAGES" | merge_pages) || { log "could not read the runner list"; exit 0; }
+  complete=$(printf '%s' "$body" | python3 -c 'import json, sys; print(json.load(sys.stdin)["complete"])')
+
+  uid=$(id -u)
+
+  while IFS=$'\t' read -r name status busy; do
+    [ -n "$name" ] || continue
+
+    plist=""
+    for p in "$HOME"/Library/LaunchAgents/actions.runner.*."$name".plist; do
+      if [ -e "$p" ]; then plist=$p; break; fi
+    done
+    if [ -z "$plist" ]; then
+      log "$name: no LaunchAgent found, skipping"
+      continue
+    fi
+    label=$(basename "$plist" .plist)
+    strikes_file="$STATE/$name.strikes"
+
+    # A runner whose LaunchAgent is not loaded is off on purpose
+    # (runners-manage.sh or runners-stop.sh). Do not restart it.
+    if ! launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+      rm -f "$strikes_file"
+      continue
+    fi
+
+    if [ "$status" = "online" ] || [ "$busy" = "true" ]; then
+      rm -f "$strikes_file"
+      continue
+    fi
+
+    n=$(( $(cat "$strikes_file" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$strikes_file"
+    if [ "$n" -lt "$STRIKES" ]; then
+      log "$name: offline (strike $n/$STRIKES)"
+      continue
+    fi
+
+    log "$name: offline for $n consecutive checks, restarting $label"
+    if launchctl kickstart -k "gui/$uid/$label"; then
+      rm -f "$strikes_file"
+    else
+      log "$name: kickstart failed (rc=$?) — is the service bootstrapped?"
+    fi
+  done < <(printf '%s' "$body" | runner_states)
+
+  # A list that misses runners would forget the alerts of those runners.
+  if [ -n "$ALLOWED_PREFIXES" ] && [ "$complete" = True ]; then
+    alert_unknown "$(printf '%s' "$body" | unknown_runners "$ALLOWED_PREFIXES")"
+  fi
+
+  # GitHub deletes a runner that stays offline for too long. A restart cannot
+  # fix that, so log each local runner whose ID is not on GitHub.
+  hint="run setup-runner-mac.sh again to register it"
+  if [ -f "$REREGISTER_PLIST" ]; then
+    # The watchdog cannot read the inventory of the daemon (root only).
+    hint="the re-registration daemon registers it again if it is in its inventory; else run setup-runner-mac.sh again"
+  fi
+  while read -r name; do
+    log "$name: not registered on GitHub (deleted?); $hint"
+  done < <(printf '%s' "$body" | deleted_runners)
+}
+
+# Tests source this file to call the functions; launchd runs it.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

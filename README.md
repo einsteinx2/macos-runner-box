@@ -1,19 +1,31 @@
 # macos-runner-box
 
-Turns a Mac into a host for GitHub Actions self-hosted runners. The Mac can be a spare MacBook that runs headless with the lid closed (in my case an M1 Air with a broken screen), or a dev Mac that also hosts runners. The setup script registers the runners as launchd services, in one or more groups with their own labels. It can keep the Mac awake, also with the lid closed. It also installs a watchdog that asks GitHub every two minutes, with a read-only token, which runners are offline, and restarts them. This catches the state that a runner gets stuck in after a long sleep or a network outage: the process is alive, but it never connects again. There is no `gh` CLI and no account sign-in on the Mac. The only credentials on the Mac are the runners' own registrations and a fine-grained PAT that can only list runners.
+Turns a Mac into a host for GitHub Actions self-hosted runners. The Mac can be a spare MacBook that runs headless with the lid closed (in my case an M1 Air with a broken screen), or a dev Mac that also hosts runners. The setup script registers the runners as launchd services, in one or more groups with their own labels. It can keep the Mac awake, also with the lid closed. It also installs a watchdog that asks GitHub every two minutes, with a read-only token, which runners are offline, and restarts them. This catches the state that a runner gets stuck in after a long sleep or a network outage: the process is alive, but it never connects again. There is no `gh` CLI and no account sign-in on the Mac. The only credentials on the Mac are the runners' own registrations and a fine-grained PAT that can only list runners. Optionally, a root daemon registers a runner again after GitHub deleted it, with a second PAT that only root can read. See [Automatic re-registration](#automatic-re-registration).
 
 ## Setup
 
-1. On the Mac: disable FileVault, enable automatic login for the runner user, and turn on Remote Login (SSH) and Screen Sharing, so that you can reach a headless Mac later. Install the Xcode Command Line Tools (`xcode-select --install`).
+1. On the Mac: turn on Remote Login (SSH) and Screen Sharing, so that you can reach a headless Mac later. Install the Xcode Command Line Tools (`xcode-select --install`). Then choose one of these:
+   - FileVault off, and automatic login for the runner user. After each restart, also after a power failure, the runner user logs in and the runners start. On a Mac with Apple silicon or a T2 chip, the internal disk stays encrypted with a key of that Mac, so a disk without its Mac shows no data. But anybody who has the Mac itself starts it and gets the session of the runner user. On an older Intel Mac, anybody who takes the disk can also read the data on it.
+   - FileVault on. macOS then has no automatic login: after a restart, the Mac waits until somebody unlocks the disk. See [FileVault](#filevault).
 2. Clone this repo onto the Mac.
 3. On another machine, create a fine-grained PAT with only **Self-hosted runners: Read-only** (org runners) or **Administration: Read-only** (repo runners).
 4. On another machine, get a runner registration token from *Settings → Actions → Runners → New self-hosted runner*. It is valid for one hour, and it registers all the runners.
-5. On the Mac, run `./setup-runner-mac.sh`. Answer the settings questions (see [Settings](#settings)). Then paste the two tokens when the script asks for them, or pass `REG_TOKEN=... WATCHDOG_TOKEN=...`.
+5. On the Mac, run `./setup-runner-mac.sh`. Answer the settings questions (see [Settings](#settings)). Then paste the two tokens when the script asks for them, or pass `REG_TOKEN=... WATCHDOG_TOKEN=...`. With `AUTO_REREGISTER=yes`, the script prints the commands that install the root daemon. An administrator runs them (see [Install the daemon](#install-the-daemon)).
 6. Check with `launchctl list | grep -E 'actions.runner|com.ben'` and `tail -f ~/Library/Logs/runner-watchdog.log`. On a headless Mac, close the lid.
+
+### FileVault
+
+With FileVault on, the data on the disk stays encrypted while the Mac is off. The cost: after each restart, somebody must unlock the disk before the runners can start.
+
+- For a planned restart (an update, for example), run `sudo fdesetup authrestart`. The Mac restarts one time with no unlock of the disk. It can then stop at the normal login window: the runners start only when the runner user is logged in. After the restart, check over `ssh` that the session of the runner user runs: `launchctl print gui/$(id -u <runner user>) >/dev/null && echo logged in`. If it does not, log in with Screen Sharing.
+- After an unplanned restart (a power failure, a crash), the Mac waits at the unlock screen. Unlock it from another place in one of these ways:
+  - An IP KVM (for example a PiKVM) on the Mac: it shows the screen and sends the keyboard, so you type the password as at the Mac.
+  - With `ssh` at the unlock screen: connect to the Mac, and give the password of a user that can unlock FileVault. Then the Mac starts up. This needs a Mac with Apple silicon, macOS 26 or later, Remote Login on, and a network connection that the Mac can use before startup (Apple documents which ones). An Intel Mac cannot do it. Try it one time before you depend on it, and keep another way (an IP KVM, or a person at the Mac).
+- Unlock as the runner user. macOS then logs in that user, and the runners start. The runner user must be able to unlock FileVault: `sudo fdesetup list` shows the users that can. Check the session as above.
 
 ## Settings
 
-At the first run, the script asks for the settings in this order and saves them in `runner.conf` next to the script:
+At the first run, the script asks for the settings in this order and saves them in `runner.conf` next to the script. It does not ask for `ALLOWED_PREFIXES` and `ALERT_CMD`: edit them in `runner.conf`. It asks for `AUTO_REREGISTER` only at the first run and with `--reconfigure`, so an older `runner.conf` still needs no answer.
 
 | Setting | Example | Meaning |
 |---------|---------|---------|
@@ -22,6 +34,9 @@ At the first run, the script asks for the settings in this order and saves them 
 | `LABELS` | `self-hosted,macOS,ARM64,air-m1` | The labels for all the runners, separated by commas. |
 | `GROUP` | `build:2:build` | One line for each runner group: `GROUP=<name>:<count>:<labels>`. See [Runner groups](#runner-groups). |
 | `KEEP_AWAKE` | `yes` | `yes`: the Mac never sleeps, also with the lid closed. `no`: the Mac sleeps normally. See [Keep-awake](#keep-awake). |
+| `AUTO_REREGISTER` | `yes` | `yes`: a root daemon registers a runner again after GitHub deleted it. The setup script prints the commands that install it. `no`: if the daemon is installed, the script prints the command that removes it. See [Automatic re-registration](#automatic-re-registration). |
+| `ALLOWED_PREFIXES` | `air-m1-,mini-` | The watchdog alerts on each runner on GitHub whose name starts with none of these prefixes. Empty: no check. See [Unknown runners](#unknown-runners). |
+| `ALERT_CMD` | `/usr/local/bin/notify-me` | The command that the watchdog runs for an alert, with the message as its last argument. Empty: the watchdog only logs the alert. |
 
 An example `runner.conf`:
 
@@ -32,6 +47,9 @@ LABELS=self-hosted,macOS,ARM64,air-m1
 KEEP_AWAKE=yes
 GROUP=build:2:build
 GROUP=uitest:2:uitest,simulator
+AUTO_REREGISTER=yes
+ALLOWED_PREFIXES=air-m1-,mini-
+ALERT_CMD=/usr/local/bin/notify-me
 ```
 
 git ignores `runner.conf`, so `git pull` updates the scripts and keeps the settings. Later runs use the saved settings and ask nothing. To change them, run `./setup-runner-mac.sh --reconfigure`: each question shows the saved value as its default. You can also edit `runner.conf`. If a value in the file is missing or not valid, the script asks for that value. So a run with no terminal (for example over `ssh` with no `-t`) needs a complete `runner.conf`. Otherwise the script stops with `No input for: ...`.
@@ -134,9 +152,75 @@ How the script turns runners off and on:
 
 ## Runners that GitHub deleted
 
-GitHub deletes a self-hosted runner that stays offline for too long, for example while the Mac is off for a week or two. The watchdog logs `not registered on GitHub` for such a runner. To register it again, run `./setup-runner-mac.sh` with a new registration token. The script compares the runner IDs on the Mac with the runners on GitHub, clears the old registration of each deleted runner, and registers it again under the same name.
+GitHub deletes a self-hosted runner that stays offline for more than 14 days, for example while the Mac is off for a few weeks. The watchdog logs `not registered on GitHub` for such a runner (only for a runner of `RUNNER_URL` and `RUNNER_PREFIX`). With `AUTO_REREGISTER=yes`, the daemon registers it again (see below). Else, run `./setup-runner-mac.sh` with a new registration token. The script compares the runner IDs on the Mac with the runners on GitHub, clears the old registration of each deleted runner, and registers it again under the same name.
+
+The script uses `config.sh --replace` only for a runner that it registers again while GitHub still has it (new labels, or `--reregister`). For a new runner or a deleted runner, the name must be free on GitHub: if GitHub has a runner with that name, the script stops before its first change. If that runner is a leftover of this Mac, remove it on GitHub, then run the script again.
 
 If GitHub rejects the stored watchdog token (a fine-grained PAT expires), the script asks for a new one. You can also pass `WATCHDOG_TOKEN=...` to replace it.
+
+## Automatic re-registration
+
+With `AUTO_REREGISTER=yes`, a root LaunchDaemon (`com.ben.runner-reregister`, the script `runner-reregister.sh`) registers a runner again after GitHub deleted it. The setup script runs as the runner user, so it does not install the daemon: an administrator installs it as root from a clone that only root can change. The setup script prints the commands.
+
+### Install the daemon
+
+Run these commands in a terminal of an administrator account. This can be the runner user. On a new Mac, run them before you start AI agents or runner jobs as that user: a process of the runner user can change files such as `~/.zshrc`, and so what a later `sudo` runs in its shell. If that risk matters to you, use another administrator account.
+
+1. The first time, clone this repo as root: `sudo -H /usr/bin/git clone <URL of this repo> /usr/local/src/macos-runner-box`.
+2. Get the new commits: `sudo -H /usr/bin/git -C /usr/local/src/macos-runner-box fetch`.
+3. Read the changes, for example with `sudo -H /usr/bin/git -C /usr/local/src/macos-runner-box log -p HEAD..origin/HEAD`. Choose the commit that you checked.
+4. Check out that commit: `sudo -H /usr/bin/git -C /usr/local/src/macos-runner-box checkout --detach <commit>`. Type the commit ID that you checked, not a branch name.
+5. Install the daemon: `sudo -H /usr/local/src/macos-runner-box/install-daemon.sh <runner user> <path of runner.conf>`. The setup script prints this line with the values.
+
+`sudo -H` gives root its own home directory, so `git` and `curl` do not read the settings of your user. `install-daemon.sh`:
+
+- Refuses to run if a directory from `/` to the clone, or one of its scripts, is not owned by root, can be changed by a group or another user, or has an ACL.
+- Reads `runner.conf` as the runner user, as data, and checks each value. It computes the runners of the groups (name, directory, URL, labels), shows them, and asks on the terminal before it writes them to the inventory `/usr/local/etc/macos-runner-box/runners.conf`. The inventory keeps the lines of other users.
+- Downloads the runner package as root into a directory that only root can read, checks it against the SHA-256 in the release notes on GitHub, and installs it in `/usr/local/libexec/macos-runner-box/runner-pkg`.
+- Installs `runner-reregister.sh` from the clone and the LaunchDaemon.
+- Asks for the re-registration PAT on the terminal, as root, if no PAT is stored, or if the stored PAT fails. `--new-token` asks for a new one.
+
+Run `install-daemon.sh` again after a change of the URL, the prefix, the labels or the groups, and to update the daemon or the runner package. To remove the daemon, its inventory, its state, its runner package and the token file, run `sudo -H /usr/local/src/macos-runner-box/install-daemon.sh --remove`, then revoke the token on GitHub. With `AUTO_REREGISTER=no`, the setup script prints this command while the daemon is installed.
+
+### What the daemon does
+
+At load and every 10 minutes, the daemon lists the runners on GitHub. A runner of the inventory is deleted if GitHub has no runner with its name. The daemon reads the runner directory only as the runner user, as data. It skips a runner that has no registration, a runner whose registration has another name or URL than the inventory, and a runner whose `.runner-box-labels` file has other labels than the inventory. It logs the last two. For each deleted runner, it:
+
+1. Stops the LaunchAgent of the runner, if it runs. If the runner is in the middle of a job, or does not stop, the daemon tries again later.
+2. Gets a registration token from the GitHub API, and runs `config.sh` as root in a temporary copy of the runner package, with the name, URL and labels of the inventory. It never passes `--replace`: if GitHub has a runner with the name, `config.sh` fails and the daemon changes nothing.
+3. Gives the new `.runner`, `.credentials` and `.credentials_rsaparams` to the runner user, in the runner directory. The `.path`, `.env` and other files of the runner do not change.
+4. Starts the LaunchAgent again if it ran before. A runner that you turned off since (with `runners-manage.sh` or `runners-stop.sh`) stays off. If the start fails, the next run tries again.
+
+Each step can stop (a restart of the Mac, for example) and continue at the next run. The new registration waits in `/usr/local/var/macos-runner-box/pending` (root only), with a record of the runner it is for, until it is in the runner directory. The daemon drops it if the inventory changed for that runner, or if the runner got a new registration since; it logs the GitHub ID to remove. If the run stops after `config.sh` wrote the registration but before the daemon kept it, the next run keeps it. If the run stops while GitHub registers the runner and before `config.sh` writes the registration, GitHub has a runner with the name and the Mac has no credentials for it: the daemon logs this, and you remove that runner on GitHub. If `config.sh` fails, the runner keeps its old registration, and the next run tries again. While the setup script runs, it holds the lock of the daemon, so the two never change the same runner at once. Each command that the daemon runs as the runner user stops after 60 seconds, so a file of the runner user cannot block the daemon.
+
+When GitHub has all the runners, the daemon does nothing and logs nothing. It logs a runner that it skips: a runner in the middle of a job, a runner with no LaunchAgent, a runner whose registration does not match the inventory, and a runner whose name GitHub gives to another runner. In the last case, if the other runner is a leftover of this Mac (for example from a registration that did not finish), remove it on GitHub, and the next run registers the runner again. Log: `/Library/Logs/macos-runner-box/reregister.log`. To see what it would do, run `sudo -H /usr/local/libexec/macos-runner-box/runner-reregister.sh --check`.
+
+The daemon needs a second fine-grained PAT, with only **Self-hosted runners: Read and write** (org runners) or **Administration: Read and write** (repo runners). Do not use the token of your `gh` CLI or a token with more permissions. `install-daemon.sh` runs `runner-reregister.sh --store-token` as root, which reads the PAT from the terminal (`/dev/tty`, hidden) and from no other input. It checks that the token can list the runners and create a registration token (it discards that registration token), then stores the PAT in `/usr/local/etc/macos-runner-box/register-token` (root:wheel, mode 600, in a directory of mode 700). Never give this token to the setup script: the setup script ignores `REREGISTER_TOKEN` and tells you to revoke it.
+
+### What the daemon protects, and what it does not
+
+A token that can register runners lets its holder add a runner to your org. That runner can get your jobs, your code and the secrets of those jobs. The daemon keeps this power with root:
+
+- The daemon gives the re-registration PAT to no process of the runner user: root reads it from the terminal and stores it in a file that only root can read. The registration tokens of the daemon stay in root processes: `config.sh` runs as root and reads the token from the `ACTIONS_RUNNER_INPUT_TOKEN` environment variable. No token is in a log or on a command line.
+- The runner user cannot change the code that root runs. Root runs only files of the root-owned clone and of the root directories above, and the runner package that root downloaded and checked. The setup script runs no file of its folder as root.
+- The runner user cannot make the daemon register a runner that is not in the inventory, or with another name, URL or labels. An administrator approves the inventory on the terminal. The daemon reads the files of the runner directory only as the runner user, as data, and checks them against the inventory.
+
+What stays trusted:
+
+- The administrator who reads the changes, types the commit ID, and approves the inventory, and the terminal session of that administrator.
+- The GitHub repo of this project at the commit that you check out, and GitHub itself: the runner package and its SHA-256 come from the releases of `actions/runner`.
+
+What stays with the runner user:
+
+- Each runner job and each process of the runner user (for example an AI agent of that user) can read all that the runner user can read. That includes the credentials of the runners (`.credentials`, `.credentials_rsaparams`), so such a process can act as one of these runners and get its jobs. So do not run jobs of code that you do not trust on a runner whose user is also your dev user. Use a separate macOS user for the runners if you need that boundary.
+- The setup script runs as the runner user. It still gets the registration token and the removal token that you paste for its own registrations: a new runner, a label change, `--reregister`, and the removal of a runner. A process of the runner user can read such a token while the setup script runs. A registration token is valid for one hour. Generate it just before the run, and do not run the setup script while a process that you do not trust runs as the runner user.
+- The setup script uses `sudo` for the power settings and for the lock of the daemon. A process of the runner user can change the setup script, so check it before you type your password for its `sudo` prompts.
+
+## Unknown runners
+
+A runner that you did not register can get your jobs. Set `ALLOWED_PREFIXES` to the name prefixes of all your runners in the org or repo (on all your Macs and other hosts), and run `./setup-runner-mac.sh`. The watchdog then checks the runner list at each run. For each runner whose name starts with none of the prefixes, it logs `ALERT: Unknown self-hosted runner on GitHub (...)` and runs `ALERT_CMD` with that message as its last argument. The command must return quickly.
+
+The watchdog alerts one time for each name in each org or repo. It keeps the names in `~/.runner-watchdog/alerted`. If `ALERT_CMD` fails, the watchdog does not keep the name, and tries again at the next run. If the runner goes away and comes back, the watchdog alerts again. The command gets no standard input. If the runner list of GitHub is not complete (for example more than 5000 runners), the watchdog sends no alert and keeps the names.
 
 ## Pausing all the runners
 
@@ -147,7 +231,13 @@ Run `./runners-start.sh` to start everything again. It starts the runners before
 ## Tokens
 
 - The registration token and the removal token are never stored: not in `runner.conf`, not in a state file, not in a log, and not in a temporary file. The setup script asks for them at each run that needs them and keeps them only in memory. `REG_TOKEN=...` and `REMOVE_TOKEN=...` set them for one run.
-- The watchdog PAT is the only stored token. The setup script writes it to `~/.runner-watchdog/token` (mode 600), because the watchdog needs it every two minutes. It can only read the list of runners.
+- The watchdog PAT is the only stored token of the runner user. The setup script writes it to `~/.runner-watchdog/token` (mode 600), because the watchdog needs it every two minutes. It can only read the list of runners.
+- With `AUTO_REREGISTER=yes`, the re-registration PAT is in a file that only root can read. Root reads it from the terminal; the setup script never gets it. See [Automatic re-registration](#automatic-re-registration).
+- The scripts give each token to `curl` on its standard input, and to `config.sh` in the `ACTIONS_RUNNER_INPUT_TOKEN` environment variable of that one command, not on a command line. So other users cannot see it in the process list. The setup script removes the token variables from the environment of its other child processes.
+
+## Tests
+
+`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
 
 ## Migration from an older version
 
