@@ -22,6 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Each test group starts with the count so far, and exits with the new count.
 fails=0
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; fails=$((fails + 1)); }
@@ -303,7 +304,7 @@ make_runner() {
   check "deleted_runners skips an incomplete list" \
     "$(printf '%s' "$(cat "$FIX/runners-page1.json")" | merge_pages | deleted_runners)" ""
   exit "$fails"
-) || fails=$((fails + $?))
+) || fails=$?
 
 # ---------------------------------------------------------------------------
 # The disk cleanup
@@ -508,7 +509,7 @@ make_runner() {
   if is_runner_dir "$HOME/actions-runner-9"; then fail "a symlink is not a runner directory"; else pass "a symlink is not a runner directory"; fi
   if (main --force) 2>/dev/null; then fail "an unknown option stops the cleanup"; else pass "an unknown option stops the cleanup"; fi
   exit "$fails"
-) || fails=$((fails + $?))
+) || fails=$?
 
 # ---------------------------------------------------------------------------
 # The re-registration daemon
@@ -842,7 +843,7 @@ make_runner() {
   check "scope_of: org" "$(scope_of https://github.com/acme)" "orgs/acme"
   check "scope_of: repo" "$(scope_of https://github.com/acme/app)" "repos/acme/app"
   exit "$fails"
-) < /dev/null || fails=$((fails + $?))
+) < /dev/null || fails=$?
 
 # ---------------------------------------------------------------------------
 # install-daemon.sh
@@ -902,7 +903,7 @@ make_runner() {
   check "update_inventory shows the new runners and changes nothing without a yes" \
     "$(grep -c 'box-extra-1' <<< "$out"):$(grep -c 'The inventory did not change' <<< "$out"):$(grep -c box-extra-1 "$REREGISTER_INVENTORY")" "1:1:0"
   exit "$fails"
-) || fails=$((fails + $?))
+) || fails=$?
 
 # ---------------------------------------------------------------------------
 # The settings in runner.conf
@@ -1000,7 +1001,7 @@ make_runner() {
   check "github_name_of prints nothing for an ID that GitHub has not" "$(github_name_of 33)" ""
   check "github_name_of prints nothing for no ID" "$(github_name_of "")" ""
   exit "$fails"
-) || fails=$((fails + $?))
+) || fails=$?
 
 echo
 if [ "$fails" -eq 0 ]; then
