@@ -301,12 +301,17 @@ use_service() {
 # Runner.Worker exists only while the runner executes a job. After a
 # self-update, the path of a runner process can hold bin.<version> in place
 # of bin.
-worker_running() {
-  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin[^/]*/Runner\.Worker" >/dev/null
-}
+worker_running() { process_running Worker; }
 
-listener_running() {
-  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin[^/]*/Runner\.Listener" >/dev/null
+listener_running() { process_running Listener; }
+
+# Return 0 if the process Runner.$1 of the runner runs. If pgrep fails, log it
+# and return 0 too: only a clear "no process" permits a change.
+process_running() {
+  local rc=0
+  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin[^/]*/Runner\.$1" >/dev/null || rc=$?
+  if [ "$rc" -gt 1 ]; then log "$R_NAME: pgrep failed (status $rc), so Runner.$1 counts as running"; fi
+  [ "$rc" -ne 1 ]
 }
 
 agent_loaded() {

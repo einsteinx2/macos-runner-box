@@ -663,7 +663,13 @@ make_runner() {
     PROC="/Users/me/actions-runner-build-33/$bin/Runner.Listener run"
     if listener_running; then fail "the daemon: a listener of another runner in $bin"; else pass "the daemon: a listener of another runner in $bin"; fi
   done
-  unset -f pgrep
+  pgrep() { return 3; }
+  printf 'x\n' > "$agents/actions.runner.acme.box-build-3.plist"
+  if eligible; then fail "eligible refuses a runner if pgrep fails"; else pass "eligible refuses a runner if pgrep fails"; fi
+  if (R_LABEL=""; stop_service); then fail "stop_service refuses a runner if pgrep fails"; else pass "stop_service refuses a runner if pgrep fails"; fi
+  check "the daemon logs a failed pgrep" "$(grep -c 'pgrep failed (status 3)' "$LOG")" "2"
+  # No process of this Mac may count in the tests below.
+  pgrep() { return 1; }
   printf 'x\n' > "$agents/actions.runner.acme.box-build-3.plist"
   worker_running() { return 0; }
   if eligible; then fail "eligible refuses a busy runner"; else pass "eligible refuses a busy runner"; fi
@@ -969,7 +975,25 @@ make_runner() {
   done
   PROC="/Users/me/actions-runner-build-1/bin/Runner.Listener run"
   if runner_busy build-1; then fail "runner_busy: a listener is not a job"; else pass "runner_busy: a listener is not a job"; fi
+  pgrep() { return 3; }
+  if err=$(runner_busy build-1 2>&1); then
+    check "runner_busy: a failed pgrep counts as busy" "$err" "pgrep failed (status 3), so actions-runner-build-1 counts as busy."
+  else
+    fail "runner_busy: a failed pgrep counts as busy"
+  fi
   unset -f pgrep
+
+  # runners-stop.sh with a fake pgrep that returns PGREP_RC, and a fake
+  # launchctl that stops nothing and writes its arguments to a file.
+  mkdir -p "$TMP/stop-bin" "$TMP/stop-home"
+  printf '#!/bin/bash\nexit "$PGREP_RC"\n' > "$TMP/stop-bin/pgrep"
+  printf '#!/bin/bash\necho "$*" >> "%s"\n' "$TMP/stop.args" > "$TMP/stop-bin/launchctl"
+  chmod +x "$TMP/stop-bin/pgrep" "$TMP/stop-bin/launchctl"
+  for v in 0:refused 1:stopped 3:refused; do
+    rm -f "$TMP/stop.args"
+    HOME="$TMP/stop-home" PATH="$TMP/stop-bin:$PATH" PGREP_RC=${v%:*} "$ROOT/runners-stop.sh" >/dev/null 2>&1
+    check "runners-stop.sh with pgrep status ${v%:*}" "$(if [ -e "$TMP/stop.args" ]; then echo stopped; else echo refused; fi)" "${v#*:}"
+  done
 
   GITHUB_LIST="11${TAB}Box-1"$'\n'"22${TAB}new-1"
   check "github_name_of prints the name of the ID in lower case" "$(github_name_of 11)" "box-1"

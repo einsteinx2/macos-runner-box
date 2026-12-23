@@ -465,8 +465,12 @@ has_runner() {
 # runner executes a job. The pattern has no $HOME prefix, because the process
 # path differs from $HOME if $HOME holds a symlink. After a self-update of the
 # runner, bin is a symlink to bin.<version>, and the process can show either.
+# If pgrep fails, print a warning and return 0: a job can run.
 runner_busy() {
-  pgrep -u "$(id -u)" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null
+  local rc=0
+  pgrep -u "$(id -u)" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null || rc=$?
+  if [ "$rc" -gt 1 ]; then echo "pgrep failed (status $rc), so actions-runner-$1 counts as busy." >&2; fi
+  [ "$rc" -ne 1 ]
 }
 
 # Print the LaunchAgent plist of runner id $1. svc.sh install writes the

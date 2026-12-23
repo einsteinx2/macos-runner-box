@@ -29,9 +29,16 @@ uid=$(id -u)
 
 # Runner.Worker only exists while a runner executes a job. Check only the
 # processes of this user, because this script stops only this user's runners.
-if [ "$force" = 0 ] && pgrep -u "$uid" -f Runner.Worker >/dev/null; then
-  echo "A runner is busy with a job. Wait for it to finish, or pass --force." >&2
-  exit 1
+if [ "$force" = 0 ]; then
+  rc=0
+  pgrep -u "$uid" -f Runner.Worker >/dev/null || rc=$?
+  if [ "$rc" = 0 ]; then
+    echo "A runner is busy with a job. Wait for it to finish, or pass --force." >&2
+    exit 1
+  elif [ "$rc" != 1 ]; then
+    echo "pgrep failed (status $rc), so a runner can be busy with a job. Try again, or pass --force." >&2
+    exit 1
+  fi
 fi
 
 labels=("$WATCHDOG_LABEL")
