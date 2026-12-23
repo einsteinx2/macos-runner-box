@@ -282,7 +282,7 @@ install_daemon() {
 
 # Remove the daemon, its inventory, its state, its runner package and its token.
 remove_daemon() {
-  local d
+  local d left="" paths
   for d in "$REREGISTER_DIR" "$REREGISTER_STATE_DIR" "$REREGISTER_BIN_DIR" /Library/LaunchDaemons; do
     root_only_path "$d" || die "Refusing to remove the re-registration daemon there."
   done
@@ -292,8 +292,14 @@ remove_daemon() {
       die "launchctl bootout failed for $REREGISTER_LABEL; run this script again."
     fi
   fi
-  rm -f "$REREGISTER_PLIST" "$REREGISTER_BIN" "$REREGISTER_TOKEN_FILE" "$REREGISTER_INVENTORY"
-  rm -rf "$REREGISTER_PKG_DIR" "$REREGISTER_STATE_DIR"
+  # An interrupted run can leave the .tmp files and the .new directory.
+  paths=("$REREGISTER_PLIST" "$REREGISTER_PLIST.tmp" "$REREGISTER_BIN" "$REREGISTER_TOKEN_FILE" "$REREGISTER_TOKEN_FILE.tmp"
+    "$REREGISTER_INVENTORY" "$REREGISTER_INVENTORY.tmp" "$REREGISTER_PKG_DIR" "$REREGISTER_PKG_DIR.new" "$REREGISTER_STATE_DIR")
+  rm -rf "${paths[@]}"
+  for d in "${paths[@]}"; do
+    if [ -e "$d" ] || [ -L "$d" ]; then left+=" $d"; fi
+  done
+  [ -z "$left" ] || die "Could not remove:$left. Run this script again, and revoke the token on GitHub."
   rmdir "$REREGISTER_DIR" "$REREGISTER_BIN_DIR" 2>/dev/null
   echo "Removed the daemon and its token. Revoke the token on GitHub too."
 }

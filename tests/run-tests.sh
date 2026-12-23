@@ -909,6 +909,19 @@ make_runner() {
   out=$(update_inventory "$me" "$TMP/inv-runner.conf" 2>&1)
   check "update_inventory shows the new runners and changes nothing without a yes" \
     "$(grep -c 'box-extra-1' <<< "$out"):$(grep -c 'The inventory did not change' <<< "$out"):$(grep -c box-extra-1 "$REREGISTER_INVENTORY")" "1:1:0"
+
+  # remove_daemon reports what it could not delete.
+  root_only_path() { :; }
+  launchctl() { return 1; }
+  REREGISTER_DIR="$TMP/rm/etc" REREGISTER_BIN_DIR="$TMP/rm/bin" REREGISTER_STATE_DIR="$TMP/rm/state"
+  REREGISTER_PLIST="$TMP/rm/d.plist" REREGISTER_BIN="$REREGISTER_BIN_DIR/run" REREGISTER_PKG_DIR="$REREGISTER_BIN_DIR/pkg"
+  REREGISTER_TOKEN_FILE="$REREGISTER_DIR/token" REREGISTER_INVENTORY="$REREGISTER_DIR/runners.conf"
+  mkdir -p "$REREGISTER_DIR" "$REREGISTER_PKG_DIR" "$REREGISTER_STATE_DIR"
+  : > "$REREGISTER_TOKEN_FILE"; : > "$REREGISTER_TOKEN_FILE.tmp"
+  if out=$(rm() { :; }; remove_daemon 2>&1); then fail "remove_daemon reports a token that stays"; else
+    check "remove_daemon reports a token that stays" "$(grep -c "Could not remove:.*$REREGISTER_TOKEN_FILE $REREGISTER_TOKEN_FILE.tmp" <<< "$out")" "1"
+  fi
+  if (remove_daemon > /dev/null 2>&1) && [ ! -e "$REREGISTER_DIR" ]; then pass "remove_daemon removes the token and its .tmp file"; else fail "remove_daemon removes the token and its .tmp file"; fi
   exit "$fails"
 ) || fails=$?
 
