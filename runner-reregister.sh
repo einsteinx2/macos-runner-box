@@ -298,13 +298,15 @@ use_service() {
   R_LABEL=${R_LABEL%.plist}
 }
 
-# Runner.Worker exists only while the runner executes a job.
+# Runner.Worker exists only while the runner executes a job. After a
+# self-update, the path of a runner process can hold bin.<version> in place
+# of bin.
 worker_running() {
-  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin/Runner\.Worker" >/dev/null
+  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin[^/]*/Runner\.Worker" >/dev/null
 }
 
 listener_running() {
-  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin/Runner\.Listener" >/dev/null
+  pgrep -u "$R_UID" -f "/${R_DIR##*/}/bin[^/]*/Runner\.Listener" >/dev/null
 }
 
 agent_loaded() {

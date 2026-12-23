@@ -365,6 +365,18 @@ make_runner() {
 
   # The eligibility checks of a normal run and of --check.
   use_runner_by_name box-build-3
+  # A fake pgrep: match the pattern against the command line PROC.
+  pgrep() { grep -qE -- "$4" <<< "$PROC"; }
+  for bin in bin bin.2.335.1; do
+    PROC="/Users/me/actions-runner-build-3/$bin/Runner.Worker spawnclient 1 2"
+    check "the daemon finds a job in $bin" "$(worker_running && echo worker; listener_running && echo listener)" "worker"
+    PROC="/Users/me/actions-runner-build-3/$bin/Runner.Listener run"
+    check "the daemon finds a listener in $bin" "$(worker_running && echo worker; listener_running && echo listener)" "listener"
+    if (R_LABEL=""; stop_service); then fail "stop_service refuses a listener in $bin"; else pass "stop_service refuses a listener in $bin"; fi
+    PROC="/Users/me/actions-runner-build-33/$bin/Runner.Listener run"
+    if listener_running; then fail "the daemon: a listener of another runner in $bin"; else pass "the daemon: a listener of another runner in $bin"; fi
+  done
+  unset -f pgrep
   printf 'x\n' > "$agents/actions.runner.acme.box-build-3.plist"
   worker_running() { return 0; }
   if eligible; then fail "eligible refuses a busy runner"; else pass "eligible refuses a busy runner"; fi
@@ -649,6 +661,21 @@ make_runner() {
   for v in --replace "a,-b" "a,.b"; do
     if check_labels "$v"; then fail "check_labels refuses $v"; else pass "check_labels refuses $v"; fi
   done
+
+  # A fake pgrep: match the pattern against the command line PROC.
+  pgrep() { grep -qE -- "$4" <<< "$PROC"; }
+  for bin in bin bin.2.335.1; do
+    PROC="/Users/me/actions-runner-build-1/$bin/Runner.Worker spawnclient 1 2"
+    if runner_busy build-1; then pass "runner_busy finds a job in $bin"; else fail "runner_busy finds a job in $bin"; fi
+    if runner_busy build-11 || runner_busy 1; then
+      fail "runner_busy: a job in $bin of another runner"
+    else
+      pass "runner_busy: a job in $bin of another runner"
+    fi
+  done
+  PROC="/Users/me/actions-runner-build-1/bin/Runner.Listener run"
+  if runner_busy build-1; then fail "runner_busy: a listener is not a job"; else pass "runner_busy: a listener is not a job"; fi
+  unset -f pgrep
 
   GITHUB_LIST="11${TAB}Box-1"$'\n'"22${TAB}new-1"
   check "github_name_of prints the name of the ID in lower case" "$(github_name_of 11)" "box-1"

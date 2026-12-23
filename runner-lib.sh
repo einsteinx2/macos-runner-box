@@ -452,9 +452,10 @@ has_runner() {
 
 # Return 0 if runner id $1 executes a job. Runner.Worker only exists while a
 # runner executes a job. The pattern has no $HOME prefix, because the process
-# path differs from $HOME if $HOME holds a symlink.
+# path differs from $HOME if $HOME holds a symlink. After a self-update of the
+# runner, bin is a symlink to bin.<version>, and the process can show either.
 runner_busy() {
-  pgrep -u "$(id -u)" -f "/actions-runner-$1/bin/Runner\.Worker" >/dev/null
+  pgrep -u "$(id -u)" -f "/actions-runner-$1/bin[^/]*/Runner\.Worker" >/dev/null
 }
 
 # Print the LaunchAgent plist of runner id $1. svc.sh install writes the
