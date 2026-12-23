@@ -222,6 +222,27 @@ A runner that you did not register can get your jobs. Set `ALLOWED_PREFIXES` to 
 
 The watchdog alerts one time for each name in each org or repo. It keeps the names in `~/.runner-watchdog/alerted`. If `ALERT_CMD` fails, the watchdog does not keep the name, and tries again at the next run. If the runner goes away and comes back, the watchdog alerts again. The command gets no standard input. If the runner list of GitHub is not complete (for example more than 5000 runners), the watchdog sends no alert and keeps the names.
 
+## A wrong address in the DNS cache
+
+macOS can keep a wrong address for a GitHub server in its DNS cache. The server then answers with a certificate for another name, jobs fail in "Set up job", the runners go offline, and a restart does not help. The runner log shows `RemoteCertificateNameMismatch`. At each run (every two minutes), the watchdog checks the certificates of the main servers that a runner needs (`GITHUB_HOSTS` in `runner-watchdog.sh`) and clears the cache if one is for another name.
+
+The reset needs root, so an administrator installs two files one time. Without them, the watchdog only logs the fault.
+
+1. `/usr/local/sbin/reset-dns-cache`, with owner `root:wheel` and mode 755. Only root can have write access to it and to each directory above it:
+
+   ```bash
+   #!/bin/bash
+   /usr/bin/dscacheutil -flushcache && /usr/bin/killall -HUP mDNSResponder
+   ```
+
+2. `/etc/sudoers.d/reset-dns-cache`, with owner `root:wheel` and mode 440. Replace `RUNNER_USER`, and check the file with `sudo visudo -c`:
+
+   ```
+   RUNNER_USER ALL=(root) NOPASSWD: /usr/local/sbin/reset-dns-cache ""
+   ```
+
+A Mac with an older watchdog gets this check after `git pull` and `./setup-runner-mac.sh`, which copies the watchdog to `~/bin`.
+
 ## Pausing all the runners
 
 To take all the runners offline without shutting down the Mac, run `./runners-stop.sh`. It stops the watchdog first, because the watchdog otherwise restarts runners that GitHub reports as offline. The script refuses to stop while a runner is in the middle of a job. Pass `--force` to stop anyway (that job fails). The services come back at the next login, unless you also pass `--persist`, which disables them until you start them again.
@@ -237,7 +258,7 @@ Run `./runners-start.sh` to start everything again. It starts the runners before
 
 ## Tests
 
-`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
+`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the check of the DNS cache with a fake `curl` and a fake `sudo`, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
 
 ## Migration from an older version
 

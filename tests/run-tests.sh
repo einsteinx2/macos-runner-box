@@ -93,6 +93,51 @@ make_runner() {
   if fetch_pages; then fail "fetch_pages fails past 5000 runners"; else check "fetch_pages fails past 5000 runners" "$API_CODE" "too-many"; fi
   unset -f curl
 
+  # The DNS check: curl fails for the host BAD_HOST with the message BAD_MSG,
+  # and after the reset with AFTER_MSG ("ok": no failure).
+  curl() {
+    local msg=$BAD_MSG
+    [ "$1 $3" = "-q -I" ] || echo "no -q or no -I" >> "$TMP/dns-reset"
+    [ -f "$TMP/dns-reset" ] && msg=$AFTER_MSG
+    [ "${!#}" = "https://$BAD_HOST/" ] && [ "$msg" != ok ] || return 0
+    printf '%s' "$msg"
+    return 60
+  }
+  sudo() { echo "$*" >> "$TMP/dns-reset"; return "$SUDO_RC"; }
+  sleep() { :; }
+  # Print the resets and the last log line, with no date.
+  dns_run() {
+    rm -f "$TMP/dns-reset"; : > "$LOG"
+    fix_dns
+    echo "$(cat "$TMP/dns-reset" 2>/dev/null)|$(tail -1 "$LOG" | cut -d' ' -f3-)"
+  }
+  DNS_RESET="$TMP/reset-dns"
+  printf '#!/bin/bash\n' > "$DNS_RESET"; chmod +x "$DNS_RESET"
+  AFTER_MSG=ok SUDO_RC=0
+  for BAD_HOST in $GITHUB_HOSTS; do
+    mismatch="SSL: no alternative certificate subject name matches target host name '$BAD_HOST'"
+    BAD_MSG=$mismatch
+    check "fix_dns clears the cache for $BAD_HOST" "$(dns_run)" "-n $DNS_RESET|$BAD_HOST: correct after the DNS reset"
+  done
+  BAD_MSG="SSL: certificate subject name 'github.com' does not match target host name '$BAD_HOST'"
+  check "fix_dns reads the other text of curl" "$(dns_run)" "-n $DNS_RESET|$BAD_HOST: correct after the DNS reset"
+  BAD_MSG=$mismatch AFTER_MSG=$mismatch
+  check "fix_dns resets one time in a run" "$(dns_run)" \
+    "-n $DNS_RESET|$BAD_HOST: still wrong after the DNS reset; trying again at the next check"
+  AFTER_MSG="Could not resolve host: x"
+  check "fix_dns claims no success with no answer" "$(dns_run)" "-n $DNS_RESET|$BAD_HOST: no answer after the DNS reset"
+  SUDO_RC=1
+  check "fix_dns logs a failed reset" "$(dns_run)" \
+    "-n $DNS_RESET|could not clear the DNS cache; check the sudo rule for $DNS_RESET (see the README)"
+  SUDO_RC=0
+  for BAD_MSG in ok "Failed to connect to x port 443" "SSL certificate problem: unable to get local issuer certificate" \
+    "SSL: no alternative certificate subject name matches target host name 'proxy.example'"; do
+    check "fix_dns leaves the cache alone: $BAD_MSG" "$(dns_run)" "|"
+  done
+  BAD_MSG=$mismatch DNS_RESET="$TMP/not-installed"
+  check "fix_dns without the reset command only logs" "$(dns_run | cut -d, -f1)" "|$BAD_HOST: certificate of another server"
+  unset -f curl sudo sleep
+
   states='{"runners": [{"id": 1, "name": "box-1 extra", "status": "online", "busy": false},
     {"id": 2, "name": "box-2", "status": "offline", "busy": false},
     {"id": 3, "name": "box-3", "status": "weird", "busy": false},

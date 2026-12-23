@@ -7,6 +7,10 @@
 # not loaded (turned off with runners-manage.sh, or stopped with
 # runners-stop.sh) is skipped.
 #
+# It also clears the DNS cache if a GitHub server has a certificate for another
+# name: macOS can keep a wrong address, and then each job and each restart fails.
+# This needs a command that runs as root (README, "A wrong address in the DNS cache").
+#
 # Allowlist: if ~/.runner-watchdog/watchdog.conf sets ALLOWED_PREFIXES (runner
 # name prefixes, separated by commas), the watchdog alerts once on each runner
 # on GitHub whose name starts with none of them. It logs the alert and runs
@@ -36,8 +40,49 @@ LOG="$HOME/Library/Logs/runner-watchdog.log"
 REREGISTER_PLIST=/Library/LaunchDaemons/com.ben.runner-reregister.plist
 ALLOWED_PREFIXES=""
 ALERT_CMD=""
+DNS_RESET=/usr/local/sbin/reset-dns-cache
+# The servers that a runner needs to get and to run a job.
+GITHUB_HOSTS="github.com api.github.com codeload.github.com broker.actions.githubusercontent.com launch.actions.githubusercontent.com
+  run.actions.githubusercontent.com results-receiver.actions.githubusercontent.com"
 
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+# Return 0 if the certificate of the host $1 is for another name, 1 if the
+# host is correct, and 2 if there is no answer to that (no network, or another
+# TLS fault, which a DNS reset cannot repair). curl looks the name up as the
+# runner does, in the system cache.
+wrong_name() {
+  local msg
+  msg=$(curl -q -s -I -o /dev/null --connect-timeout 5 --max-time 8 -w '%{errormsg}' "https://$1/") && return 1
+  # The message names the host, so a wrong certificate of a proxy does not count.
+  case "$msg" in *"subject name"*match*"'$1'"*) return 0 ;; esac
+  return 2
+}
+
+# Clear the DNS cache if it holds a wrong address for a GitHub server.
+fix_dns() {
+  local host bad="" rc=0
+  for host in $GITHUB_HOSTS; do
+    if wrong_name "$host"; then bad=$host; break; fi
+  done
+  [ -n "$bad" ] || return 0
+  if [ ! -x "$DNS_RESET" ]; then
+    log "$bad: certificate of another server, perhaps a wrong address in the DNS cache; $DNS_RESET is missing (see the README)"
+    return 0
+  fi
+  log "$bad: certificate of another server, clearing the DNS cache"
+  if ! sudo -n "$DNS_RESET" >/dev/null 2>&1; then
+    log "could not clear the DNS cache; check the sudo rule for $DNS_RESET (see the README)"
+    return 0
+  fi
+  sleep 2
+  wrong_name "$bad" || rc=$?
+  case "$rc" in
+    0) log "$bad: still wrong after the DNS reset; trying again at the next check" ;;
+    1) log "$bad: correct after the DNS reset" ;;
+    *) log "$bad: no answer after the DNS reset" ;;
+  esac
+}
 
 # Read ALLOWED_PREFIXES and ALERT_CMD from the file $1 (KEY=value lines).
 # The file is data: never source it.
@@ -61,7 +106,7 @@ fetch_pages() {
   while :; do
     # curl reads the header from stdin, so the token is not on its command line.
     resp=$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
-      | curl -sS --max-time 20 -K - -w '\n%{http_code}' \
+      | curl -q -sS --max-time 20 -K - -w '\n%{http_code}' \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
         "https://api.github.com/$SCOPE/actions/runners?per_page=100&page=$page" 2>/dev/null) \
@@ -228,6 +273,7 @@ main() {
   [ -r "$TOKEN_FILE" ] || { log "no token at $TOKEN_FILE"; exit 1; }
   TOKEN=$(tr -d '[:space:]' < "$TOKEN_FILE")
   read_conf "$CONF_FILE"
+  fix_dns
 
   if ! fetch_pages; then
     case "$API_CODE" in

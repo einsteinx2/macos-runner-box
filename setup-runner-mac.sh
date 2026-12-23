@@ -453,7 +453,7 @@ fetch_runner_ids() {
   while :; do
     # curl reads the header from stdin, so the token is not on its command line.
     resp=$(printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '[:space:]' < "$TOKEN_DIR/token")" \
-      | curl -sS --max-time 20 -K - -w '\n%{http_code}' \
+      | curl -q -sS --max-time 20 -K - -w '\n%{http_code}' \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: 2022-11-28" \
       "https://api.github.com/$SCOPE/actions/runners?per_page=100&page=$page" 2>/dev/null) \
@@ -705,12 +705,12 @@ if [ "$need_token" = 1 ] && [ -z "${REG_TOKEN:-}" ]; then
 fi
 
 # Latest version from the unauthenticated releases redirect (no API, no token).
-VER=$(curl -fsSI https://github.com/actions/runner/releases/latest \
+VER=$(curl -q -fsSI https://github.com/actions/runner/releases/latest \
   | awk -F'/tag/v' 'tolower($0) ~ /^location:/ {print $2}' | tr -d '\r\n')
 [ -n "$VER" ] || { echo "Could not determine runner version"; exit 1; }
 TARBALL="/tmp/actions-runner-$ARCH-$VER.tar.gz"
 # The release notes give the SHA-256 of each package (unauthenticated API).
-SHA=$(curl -fsS --max-time 20 "https://api.github.com/repos/actions/runner/releases/tags/v$VER" \
+SHA=$(curl -q -fsS --max-time 20 "https://api.github.com/repos/actions/runner/releases/tags/v$VER" \
   | python3 -c '
 import json, re, sys
 a = sys.argv[1]
@@ -727,7 +727,7 @@ if [ -f "$TARBALL" ] && ! sha_ok "$TARBALL"; then
 fi
 if [ ! -f "$TARBALL" ]; then
   # Download to a temporary name so an interrupted transfer never becomes the cache.
-  curl -fsSL -o "$TARBALL.part" \
+  curl -q -fsSL -o "$TARBALL.part" \
     "https://github.com/actions/runner/releases/download/v$VER/actions-runner-$ARCH-$VER.tar.gz"
   sha_ok "$TARBALL.part" || { echo "The SHA-256 of the downloaded runner package is wrong"; rm -f "$TARBALL.part"; exit 1; }
   mv "$TARBALL.part" "$TARBALL"
