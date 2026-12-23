@@ -8,7 +8,7 @@
 
 # Each test group runs in a subshell and calls the functions of a sourced
 # script, so shellcheck sees its variables as lost or unused.
-# shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2329
+# shellcheck disable=SC2016,SC2030,SC2031,SC2032,SC2034,SC2329
 # shellcheck source-path=SCRIPTDIR/..
 
 set -u
@@ -220,6 +220,211 @@ make_runner() {
     "$(printf '%s' "$body" | deleted_runners)" "box-2"
   check "deleted_runners skips an incomplete list" \
     "$(printf '%s' "$(cat "$FIX/runners-page1.json")" | merge_pages | deleted_runners)" ""
+  exit "$fails"
+) || fails=$((fails + $?))
+
+# ---------------------------------------------------------------------------
+# The disk cleanup
+
+(
+  # shellcheck source=runner-cleanup.sh
+  . "$ROOT/runner-cleanup.sh"
+  HOME="$TMP/clean-home"
+  LOG="$TMP/clean.log"
+  mkdir -p "$HOME"
+  run() { main > /dev/null; }
+  BUSY_DIR=none PGREP_RC=1
+  pgrep() {
+    case "$4" in *"/$BUSY_DIR/"*) return 0 ;; esac; return "$PGREP_RC"
+  }
+  # A test cannot set an old change time, so this find reads the modification
+  # time in its place.
+  old_find() {
+    local a args=()
+    for a in "$@"; do
+      if [ "$a" = -cmin ]; then a=-mmin; fi
+      args+=("$a")
+    done
+    command find "${args[@]}"
+  }
+  find() { old_find "$@"; }
+  make_old() { command find "$@" -exec touch -h -t 202001010000 {} +; }
+
+  # Set up the runner directory $1 as it is after two self-updates, long ago.
+  updated_runner() {
+    local r="$HOME/$1" v
+    make_runner "$r" 1 box-1 https://github.com/acme
+    for v in 2.330.0 2.331.0 2.332.0; do
+      mkdir -p "$r/bin.$v" "$r/externals.$v/node20"
+      echo x > "$r/bin.$v/Runner.Listener"
+      echo x > "$r/externals.$v/node20/node"
+    done
+    ln -s "$r/bin.2.332.0" "$r/bin"
+    ln -s "$r/externals.2.332.0" "$r/externals"
+    mkdir -p "$r/_diag/pages" "$r/_work/_update/bin" "$r/_work/_temp/job" "$r/_work/_tool/node" "$r/_work/app/app"
+    for v in config.sh svc.sh .credentials .credentials_rsaparams .env .path .service bin.backup _diag/old.log \
+      _diag/pages/old.log _work/_update/bin/x _work/_temp/job/old _work/_tool/node/x _work/app/app/x; do
+      echo x > "$r/$v"
+    done
+    make_old "$r"
+    echo x > "$r/_diag/new.log"
+    echo x > "$r/_work/_temp/new"
+  }
+  # Print all that is in the runner directory $1.
+  tree() { (cd "$HOME/$1" && command find . | sort); }
+  # Print what is gone from the runner directory $1 since BEFORE.
+  removed() { comm -23 <(printf '%s\n' "$BEFORE") <(tree "$1") | tr '\n' ' '; }
+
+  a=actions-runner-build-1
+  updated_runner "$a"
+  BEFORE=$(tree "$a")
+  out=$(main --dry-run)
+  check "a dry run removes nothing" "$(removed "$a")" ""
+  check "a dry run names the old versions, _update and the old files" \
+    "$(grep -c '^would remove' <<< "$out"):$(grep -c '^dry run: would free' <<< "$out")" "7:1"
+  check "a dry run writes no log" "$([ -e "$LOG" ] && echo log)" ""
+  run
+  gone="./_diag/old.log ./_diag/pages/old.log ./_work/_temp/job/old ./_work/_update ./_work/_update/bin ./_work/_update/bin/x "
+  for v in 2.330.0 2.331.0; do gone+="./bin.$v ./bin.$v/Runner.Listener "; done
+  for v in 2.330.0 2.331.0; do gone+="./externals.$v ./externals.$v/node20 ./externals.$v/node20/node "; done
+  check "a run removes only the old versions, _update and the old files" "$(removed "$a")" "$gone"
+  check "a run logs the result" "$(grep -c ' done: removed ' "$LOG")" "1"
+
+  # With the real change time, no file is old, whatever its modification time.
+  b=actions-runner-2
+  updated_runner "$b"
+  BEFORE=$(tree "$b")
+  unset -f find
+  run
+  check "a file with an old modification time that changed now stays" "$(removed "$b")" ""
+  find() { old_find "$@"; }
+
+  BUSY_DIR=$b
+  run
+  check "a runner that executes a job is skipped" \
+    "$(removed "$b"):$(grep -c "$b executes a job; skipped" "$LOG")" ":1"
+  BUSY_DIR=none PGREP_RC=3
+  run
+  check "a runner is skipped if pgrep fails" "$(removed "$b")" ""
+  PGREP_RC=1
+
+  # A self-update that runs: the new version is there, the symlink is old.
+  mkdir -p "$HOME/$b/bin.2.333.0"
+  echo x > "$HOME/$b/_work/_update/new"
+  run
+  check "a new version and a fresh _update stay" "$(cd "$HOME/$b" && echo bin.* _work/_update/*)" \
+    "bin.2.332.0 bin.2.333.0 bin.backup _work/_update/bin _work/_update/new"
+
+  # Symlinks that lead out of the runner directory.
+  c=actions-runner-ui-tests-3
+  updated_runner "$c"
+  r="$HOME/$c" o="$TMP/clean-outside"
+  mkdir -p "$o/_temp" "$o/_update" "$o/diag" "$o/bin.2.330.0"
+  for v in _temp _update diag bin.2.330.0; do echo x > "$o/$v/x"; done
+  make_old "$o"
+  for v in _work _diag bin.2.330.0; do mv "$r/$v" "$r/moved$v"; done
+  ln -s "$o" "$r/_work"
+  ln -s "$o/diag" "$r/_diag"
+  ln -s "$o/bin.2.330.0" "$r/bin.2.330.0"
+  run
+  check "a run follows no symlink out of the runner directory" \
+    "$(command find "$o" -type f | grep -c .):$(grep -c REFUSED "$LOG")" "4:4"
+  rm "$r/bin"
+  ln -s "$o/bin.2.330.0" "$r/bin"
+  mkdir "$r/bin.2.331.0"
+  make_old "$r/bin.2.331.0" "$r/bin"
+  run
+  check "a bin symlink to an unexpected place keeps all the versions" "$([ -d "$r/bin.2.331.0" ] && echo kept)" "kept"
+
+  n=20
+  # Set up a new runner directory: its name in d, its path in r.
+  next_runner() { n=$((n + 1)); d="actions-runner-$n"; r="$HOME/$d"; updated_runner "$d"; }
+  versions() { (cd "$r" && echo bin.2* externals.2*); }
+  all_versions=$(next_runner; versions)
+
+  # A self-update switches the symlinks within minutes of its last change.
+  next_runner
+  touch -h "$r/bin"
+  echo x > "$r/externals.2.330.0/node20/new"
+  clean_runner "$r"
+  check "a version stays after a switch or a change in the last days" "$(versions)" \
+    "bin.2.330.0 bin.2.331.0 bin.2.332.0 externals.2.330.0 externals.2.332.0"
+  next_runner
+  rm "$r/bin" "$r/externals"
+  prune_versions "$r"
+  check "the versions stay while the symlinks are missing" "$(versions)" "$all_versions"
+  next_runner
+  command mv "$r/bin.2.332.0" "$r/moved"
+  prune_versions "$r"
+  check "the versions stay if the current one is missing" "$(versions)" \
+    "bin.2.330.0 bin.2.331.0 externals.2.332.0"
+
+  # A job that starts during the cleanup and ends at once: pgrep finds it only
+  # at call $JOB_AT. The cleanup must leave this runner alone from then on.
+  for JOB_AT in 1 2 3 4 7 8; do
+    next_runner
+    : > "$TMP/clean-calls"
+    (
+      pgrep() { echo x >> "$TMP/clean-calls"; [ "$(grep -c x "$TMP/clean-calls")" = "$JOB_AT" ]; }
+      clean_runner "$r"
+    )
+    check "a job at check $JOB_AT stops the cleanup of the runner" \
+      "$(grep -c x "$TMP/clean-calls"):$(grep -c "$d executes a job; skipped" "$LOG")" "$JOB_AT:1"
+  done
+  check "the files of the later steps stay" "$(cd "$r" && echo _work/_temp/job/*)" "_work/_temp/job/old"
+
+  # /System/Volumes/Preboot is another volume than /System on each Mac.
+  other_disk() (
+    HOME=/
+    real_dir() { local p; p=$(cd -P -- "$1" && pwd -P); echo "${p%/}"; }
+    is_plain_dir /System "$1" && echo same
+  )
+  check "is_plain_dir refuses another disk" "$(other_disk Library):$(other_disk Volumes/Preboot)" "same:"
+
+  # A scan that fails says nothing about the age.
+  next_runner
+  BEFORE=$(tree "$d")
+  find() { return 1; }
+  clean_runner "$r"
+  find() { old_find "$@"; }
+  check "a failed age scan keeps everything" "$(removed "$d")" ""
+  chmod 000 "$r/externals.2.330.0/node20"
+  remove_dir "$r" externals.2.330.0
+  chmod 755 "$r/externals.2.330.0/node20"
+  check "a directory that find cannot read stays" \
+    "$([ -e "$r/externals.2.330.0/node20/node" ] && echo kept):$(grep -c "could not check the age of $r/externals.2.330.0; kept" "$LOG")" "kept:1"
+
+  # Only what is gone counts.
+  dd if=/dev/zero of="$r/bin.2.330.0/big" bs=1048576 count=3 2>/dev/null
+  dd if=/dev/zero of="$r/_diag/big.log" bs=1048576 count=2 2>/dev/null
+  make_old "$r"
+  FREED_KB=0
+  rm() { return 1; }
+  chmod 555 "$r/_diag" "$r/_diag/pages" "$r/_work/_temp" "$r/_work/_temp/job"
+  clean_runner "$r"
+  unset -f rm
+  chmod 755 "$r/_diag" "$r/_diag/pages" "$r/_work/_temp" "$r/_work/_temp/job"
+  check "a failed delete is not counted" "$FREED_KB:$(removed "$d")" "0:"
+  make_old "$r"
+  clean_runner "$r"
+  check "the next run finishes a failed delete" "$(versions):$((FREED_KB / 1024))" "bin.2.332.0 externals.2.332.0:5"
+
+  # Directories that are not a runner of the setup script.
+  mkdir -p "$HOME/other"
+  for d in actions-runner-build-1-old actions-runner-backup-1 actions-runner-backup-1700000000 other/actions-runner-1; do
+    updated_runner "$d"
+    if [ "$d" = actions-runner-backup-1 ]; then rm "$HOME/$d/.runner"; fi
+    BEFORE=$(tree "$d")
+    run
+    if is_runner_dir "$HOME/$d"; then
+      fail "$d is not a runner directory"
+    else
+      check "$d is not a runner directory" "$(removed "$d")" ""
+    fi
+  done
+  ln -s "$HOME/other/actions-runner-1" "$HOME/actions-runner-9"
+  if is_runner_dir "$HOME/actions-runner-9"; then fail "a symlink is not a runner directory"; else pass "a symlink is not a runner directory"; fi
+  if (main --force) 2>/dev/null; then fail "an unknown option stops the cleanup"; else pass "an unknown option stops the cleanup"; fi
   exit "$fails"
 ) || fails=$((fails + $?))
 

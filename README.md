@@ -1,6 +1,6 @@
 # macos-runner-box
 
-Turns a Mac into a host for GitHub Actions self-hosted runners. The Mac can be a spare MacBook that runs headless with the lid closed (in my case an M1 Air with a broken screen), or a dev Mac that also hosts runners. The setup script registers the runners as launchd services, in one or more groups with their own labels. It can keep the Mac awake, also with the lid closed. It also installs a watchdog that asks GitHub every two minutes, with a read-only token, which runners are offline, and restarts them. This catches the state that a runner gets stuck in after a long sleep or a network outage: the process is alive, but it never connects again. There is no `gh` CLI and no account sign-in on the Mac. The only credentials on the Mac are the runners' own registrations and a fine-grained PAT that can only list runners. Optionally, a root daemon registers a runner again after GitHub deleted it, with a second PAT that only root can read. See [Automatic re-registration](#automatic-re-registration).
+Turns a Mac into a host for GitHub Actions self-hosted runners. The Mac can be a spare MacBook that runs headless with the lid closed (in my case an M1 Air with a broken screen), or a dev Mac that also hosts runners. The setup script registers the runners as launchd services, in one or more groups with their own labels. It can keep the Mac awake, also with the lid closed. It also installs a watchdog that asks GitHub every two minutes, with a read-only token, which runners are offline, and restarts them. This catches the state that a runner gets stuck in after a long sleep or a network outage: the process is alive, but it never connects again. A daily cleanup removes old files in the runner directories. See [Disk space](#disk-space). There is no `gh` CLI and no account sign-in on the Mac. The only credentials on the Mac are the runners' own registrations and a fine-grained PAT that can only list runners. Optionally, a root daemon registers a runner again after GitHub deleted it, with a second PAT that only root can read. See [Automatic re-registration](#automatic-re-registration).
 
 ## Setup
 
@@ -222,6 +222,24 @@ A runner that you did not register can get your jobs. Set `ALLOWED_PREFIXES` to 
 
 The watchdog alerts one time for each name in each org or repo. It keeps the names in `~/.runner-watchdog/alerted`. If `ALERT_CMD` fails, the watchdog does not keep the name, and tries again at the next run. If the runner goes away and comes back, the watchdog alerts again. The command gets no standard input. If the runner list of GitHub is not complete (for example more than 5000 runners), the watchdog sends no alert and keeps the names.
 
+## Disk space
+
+The setup script installs `runner-cleanup.sh` in `~/bin` with a LaunchAgent. It runs as the runner user at login and each day at 04:30. If the Mac sleeps at that time, it runs when the Mac wakes. It removes only files in the runner directories `~/actions-runner-*`:
+
+- `_work/_update`, and each `bin.<version>` and `externals.<version>` directory that the symlinks `bin` and `externals` do not point to. A self-update of the runner can leave them. The script removes them only if nothing in them, and no symlink, changed for 3 days. A self-update takes minutes, so it cannot be in the middle of one then.
+- Files in `_diag` (the runner logs) older than 7 days.
+- Files in `_work/_temp` older than 2 days. The runner clears this directory itself, but not after a crash.
+
+The age is the time since the file last changed on this disk, not its modification time, so an unpacked file with an old date is not old. If the script cannot read all of a directory, it keeps the directory. The script skips a runner that executes a job. It checks this again before each step, and it leaves the runner alone until the next run if a job started. It keeps the registration files, the current version of the runner, `_work/_tool`, and the checkouts. It never deletes through a symlink or on another disk that is mounted in a runner directory. If a run stops in the middle, a later run removes the rest.
+
+To see what a run removes, with no change: `./runner-cleanup.sh --dry-run`. The log is `~/Library/Logs/runner-cleanup.log`.
+
+The script touches nothing outside the runner directories, because the Mac can also be a dev Mac:
+
+- **Temporary files** (`$TMPDIR` in `/private/var/folders`): macOS itself removes files there after 3 days without use. A workflow that leaves large files there still uses the space of the last days, so let the workflow delete its own files at its end.
+- **Simulator devices**: a project can keep a device across runs, and the script cannot know which device nobody needs. `xcrun simctl delete unavailable` removes the devices of runtimes that are gone.
+- **Caches** (Xcode DerivedData, Go, npm, the caches of a project): a cleanup makes the next build slow, and your own work can use the same cache. Clear them by hand if you need the space.
+
 ## A wrong address in the DNS cache
 
 macOS can keep a wrong address for a GitHub server in its DNS cache. The server then answers with a certificate for another name, jobs fail in "Set up job", the runners go offline, and a restart does not help. The runner log shows `RemoteCertificateNameMismatch`. At each run (every two minutes), the watchdog checks the certificates of the main servers that a runner needs (`GITHUB_HOSTS` in `runner-watchdog.sh`, and the servers of the last jobs from the runner logs) and clears the cache if one is for another name.
@@ -258,7 +276,7 @@ Run `./runners-start.sh` to start everything again. It starts the runners before
 
 ## Tests
 
-`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the check of the DNS cache with a fake `curl` and a fake `sudo`, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
+`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the check of the DNS cache with a fake `curl` and a fake `sudo`, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the disk cleanup in a temporary home directory, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
 
 ## Migration from an older version
 

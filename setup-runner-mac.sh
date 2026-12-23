@@ -80,7 +80,10 @@
 # --reconfigure ask for it. While the daemon is installed, the script holds
 # the lock of the daemon, so that the two never change the same runner at once.
 #
-# Put runner-lib.sh and runner-watchdog.sh next to this script.
+# Disk cleanup: the script installs runner-cleanup.sh as a LaunchAgent. At
+# login and once a day, it removes old files in the runner directories.
+#
+# Put runner-lib.sh, runner-watchdog.sh and runner-cleanup.sh next to this script.
 
 set -euo pipefail
 # Keep the tokens out of the environment of each child process. config.sh
@@ -838,6 +841,31 @@ mv "$WATCHDOG_CONF.tmp" "$WATCHDOG_CONF"
 launchctl bootout "gui/$(id -u)/com.ben.runner-watchdog" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$AGENTS/com.ben.runner-watchdog.plist"
 
+echo "== Cleanup LaunchAgent (at login and once a day) =="
+cp "$HERE/runner-cleanup.sh" "$BIN_DIR/runner-cleanup.sh"
+chmod +x "$BIN_DIR/runner-cleanup.sh"
+# launchd starts a run that the Mac slept through when it wakes. RunAtLoad
+# covers a Mac that is off at that time.
+cat > "$AGENTS/com.ben.runner-cleanup.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.ben.runner-cleanup</string>
+  <key>ProgramArguments</key>
+  <array><string>$BIN_DIR/runner-cleanup.sh</string></array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/runner-cleanup.out</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/runner-cleanup.err</string>
+</dict>
+</plist>
+EOF
+launchctl bootout "gui/$(id -u)/com.ben.runner-cleanup" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$AGENTS/com.ben.runner-cleanup.plist"
+
 # The daemon runs root code. This script runs as the runner user, so it only
 # prints the commands: an administrator runs them, with the commit that they
 # checked.
@@ -874,4 +902,4 @@ if [ "${#off_names[@]}" -gt 0 ]; then
 fi
 echo "Done. Check:"
 echo "  launchctl list | grep -E 'actions.runner|com.ben'"
-echo "  tail -f ~/Library/Logs/runner-watchdog.log"
+echo "  tail -f ~/Library/Logs/runner-watchdog.log ~/Library/Logs/runner-cleanup.log"
