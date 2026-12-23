@@ -25,7 +25,7 @@ With FileVault on, the data on the disk stays encrypted while the Mac is off. Th
 
 ## Settings
 
-At the first run, the script asks for the settings in this order and saves them in `runner.conf` next to the script. It does not ask for `ALLOWED_PREFIXES` and `ALERT_CMD`: edit them in `runner.conf`. It asks for `AUTO_REREGISTER` only at the first run and with `--reconfigure`, so an older `runner.conf` still needs no answer.
+At the first run, the script asks for the settings in this order and saves them in `runner.conf` next to the script. It does not ask for `ALLOWED_PREFIXES`, `ALERT_CMD` and `DISK_LOW_FREE_GB`: edit them in `runner.conf`. It asks for `AUTO_REREGISTER` only at the first run and with `--reconfigure`, so an older `runner.conf` still needs no answer.
 
 | Setting | Example | Meaning |
 |---------|---------|---------|
@@ -37,6 +37,7 @@ At the first run, the script asks for the settings in this order and saves them 
 | `AUTO_REREGISTER` | `yes` | `yes`: a root daemon registers a runner again after GitHub deleted it. The setup script prints the commands that install it. `no`: if the daemon is installed, the script prints the command that removes it. See [Automatic re-registration](#automatic-re-registration). |
 | `ALLOWED_PREFIXES` | `air-m1-,mini-` | The watchdog alerts on each runner on GitHub whose name starts with none of these prefixes. Empty: no check. See [Unknown runners](#unknown-runners). |
 | `ALERT_CMD` | `/usr/local/bin/notify-me` | The command that the watchdog runs for an alert, with the message as its last argument. Empty: the watchdog only logs the alert. |
+| `DISK_LOW_FREE_GB` | `50` | The watchdog alerts if the disk has less free space than this, in GB. Empty: 20. `0`: no check. See [Disk space](#disk-space). |
 
 An example `runner.conf`:
 
@@ -50,6 +51,7 @@ GROUP=uitest:2:uitest,simulator
 AUTO_REREGISTER=yes
 ALLOWED_PREFIXES=air-m1-,mini-
 ALERT_CMD=/usr/local/bin/notify-me
+DISK_LOW_FREE_GB=50
 ```
 
 git ignores `runner.conf`, so `git pull` updates the scripts and keeps the settings. Later runs use the saved settings and ask nothing. To change them, run `./setup-runner-mac.sh --reconfigure`: each question shows the saved value as its default. You can also edit `runner.conf`. If a value in the file is missing or not valid, the script asks for that value. So a run with no terminal (for example over `ssh` with no `-t`) needs a complete `runner.conf`. Otherwise the script stops with `No input for: ...`.
@@ -240,6 +242,10 @@ The script touches nothing outside the runner directories, because the Mac can a
 - **Simulator devices**: a project can keep a device across runs, and the script cannot know which device nobody needs. `xcrun simctl delete unavailable` removes the devices of runtimes that are gone.
 - **Caches** (Xcode DerivedData, Go, npm, the caches of a project): a cleanup makes the next build slow, and your own work can use the same cache. Clear them by hand if you need the space.
 
+### The low disk alert
+
+At each run, the watchdog checks the free space on the disk of the home directory. If it is under `DISK_LOW_FREE_GB`, the watchdog logs `ALERT: Low disk space on runner host ...` and runs `ALERT_CMD` with that message, one time. It alerts again only after the free space was at least 2 GB above the limit. If `ALERT_CMD` fails, or if there is no `ALERT_CMD` and the log is not writable, the watchdog tries again at the next run. If it cannot save that it sent the alert, it logs this and sends the alert again at the next run. The alert starts no cleanup.
+
 ## A wrong address in the DNS cache
 
 macOS can keep a wrong address for a GitHub server in its DNS cache. The server then answers with a certificate for another name, jobs fail in "Set up job", the runners go offline, and a restart does not help. The runner log shows `RemoteCertificateNameMismatch`. At each run (every two minutes), the watchdog checks the certificates of the main servers that a runner needs (`GITHUB_HOSTS` in `runner-watchdog.sh`, and the servers of the last jobs from the runner logs) and clears the cache if one is for another name.
@@ -276,7 +282,7 @@ Run `./runners-start.sh` to start everything again. It starts the runners before
 
 ## Tests
 
-`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the check of the DNS cache with a fake `curl` and a fake `sudo`, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the disk cleanup in a temporary home directory, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
+`tests/run-tests.sh` tests the logic of the scripts with fixture files: the allowlist, the check of the DNS cache with a fake `curl` and a fake `sudo`, the runner list of GitHub, the inventory of the daemon and the comparison with GitHub and with the runner directory, the registration with a fake `config.sh`, the pending and interrupted registrations, the check that no token reaches a file, a log or a process of the runner user, the restart of the LaunchAgents with a fake `launchctl`, the disk cleanup in a temporary home directory, the low disk alert with a fake `df`, the root directory checks of `install-daemon.sh`, and the settings. It runs as one user: it calls no GitHub API, runs no `sudo`, and changes no launchd job.
 
 ## Migration from an older version
 

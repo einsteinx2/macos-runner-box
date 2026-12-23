@@ -161,6 +161,14 @@ check_prefixes() {
   VALID=$v
 }
 
+# The low disk limit in GB: a whole number (0 = no check), or empty.
+check_disk_limit() {
+  case "$1" in
+    ''|0) VALID=$1 ;;
+    *) check_count "$1" ;;
+  esac
+}
+
 # yes or no, in any case, or y or n. The normal form is "yes" or "no".
 check_yes_no() {
   case "$(lower "$1")" in
@@ -247,7 +255,7 @@ split_group() {
 
 # Read the settings file $1 as data (KEY=value lines; never source it). Set
 # RUNNER_URL, RUNNER_PREFIX, LABELS, KEEP_AWAKE, AUTO_REREGISTER,
-# ALLOWED_PREFIXES and ALERT_CMD (empty if missing), and
+# ALLOWED_PREFIXES, ALERT_CMD and DISK_LOW_FREE_GB (empty if missing), and
 # GROUP_LINES to the values of the GROUP lines, without checks. An old file
 # with RUNNER_COUNT=N and no GROUP line reads as one group with no name,
 # ":N:". Set CONF_OLD to 1 if the file has RUNNER_COUNT, so the caller
@@ -255,7 +263,7 @@ split_group() {
 load_config() {
   local line key value count=""
   RUNNER_URL="" RUNNER_PREFIX="" LABELS="" KEEP_AWAKE=""
-  AUTO_REREGISTER="" ALLOWED_PREFIXES="" ALERT_CMD=""
+  AUTO_REREGISTER="" ALLOWED_PREFIXES="" ALERT_CMD="" DISK_LOW_FREE_GB=""
   GROUP_LINES=()
   CONF_OLD=0
   [ -f "$1" ] || return 0
@@ -272,7 +280,7 @@ load_config() {
       value=${value%[\"\']}
     fi
     case "$key" in
-      RUNNER_URL|RUNNER_PREFIX|LABELS|KEEP_AWAKE|AUTO_REREGISTER|ALLOWED_PREFIXES|ALERT_CMD)
+      RUNNER_URL|RUNNER_PREFIX|LABELS|KEEP_AWAKE|AUTO_REREGISTER|ALLOWED_PREFIXES|ALERT_CMD|DISK_LOW_FREE_GB)
         printf -v "$key" '%s' "$value" ;;
       RUNNER_COUNT) count=$value; CONF_OLD=1 ;;
       GROUP) GROUP_LINES+=("$value") ;;
@@ -348,6 +356,9 @@ save_config() {
     echo "# as its last argument. Empty: no check, or no command."
     echo "ALLOWED_PREFIXES=$ALLOWED_PREFIXES"
     echo "ALERT_CMD=$ALERT_CMD"
+    echo "# The watchdog also alerts if the disk has less free space than this, in GB."
+    echo "# Empty: 20. 0: no check."
+    echo "DISK_LOW_FREE_GB=$DISK_LOW_FREE_GB"
   } > "$1.tmp"
   mv "$1.tmp" "$1"
 }

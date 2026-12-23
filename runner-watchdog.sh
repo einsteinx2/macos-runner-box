@@ -18,6 +18,12 @@
 # names that it alerted on are in ~/.runner-watchdog/alerted. setup-runner-mac.sh
 # writes watchdog.conf from runner.conf.
 #
+# Low disk: if the free space on the disk of the home directory is under
+# DISK_LOW_FREE_GB (watchdog.conf; 20 if empty, 0 = no check), the watchdog
+# alerts once in the same way. ~/.runner-watchdog/disk-low marks the alert.
+# While the disk is fine, the same file has the name disk-ok: a full disk can
+# refuse a new file, but a rename needs no space for one.
+#
 # Token: a fine-grained PAT stored in ~/.runner-watchdog/token (mode 600).
 #   Org runners:  Organization permissions -> "Self-hosted runners: Read-only"
 #   Repo runners: Repository permissions   -> "Administration: Read-only"
@@ -36,10 +42,13 @@ STATE="$HOME/.runner-watchdog"
 TOKEN_FILE="$STATE/token"
 CONF_FILE="$STATE/watchdog.conf"
 ALERTED_FILE="$STATE/alerted"
+DISK_LOW_FILE="$STATE/disk-low"
+DISK_OK_FILE="$STATE/disk-ok"
 LOG="$HOME/Library/Logs/runner-watchdog.log"
 REREGISTER_PLIST=/Library/LaunchDaemons/com.ben.runner-reregister.plist
 ALLOWED_PREFIXES=""
 ALERT_CMD=""
+DISK_LOW_FREE_GB=""
 DNS_RESET=/usr/local/sbin/reset-dns-cache
 # The servers that a runner needs to get and to run a job.
 GITHUB_HOSTS="github.com api.github.com codeload.github.com broker.actions.githubusercontent.com launch.actions.githubusercontent.com
@@ -101,7 +110,8 @@ fix_dns() {
   esac
 }
 
-# Read ALLOWED_PREFIXES and ALERT_CMD from the file $1 (KEY=value lines).
+# Read ALLOWED_PREFIXES, ALERT_CMD and DISK_LOW_FREE_GB from the file $1
+# (KEY=value lines).
 # The file is data: never source it.
 read_conf() {
   local line
@@ -110,6 +120,7 @@ read_conf() {
     case "${line%%=*}" in
       ALLOWED_PREFIXES) ALLOWED_PREFIXES=${line#*=} ;;
       ALERT_CMD)        ALERT_CMD=${line#*=} ;;
+      DISK_LOW_FREE_GB) DISK_LOW_FREE_GB=${line#*=} ;;
     esac
   done < "$1"
 }
@@ -218,6 +229,17 @@ run_alert() {
   /bin/bash -c "$ALERT_CMD"' "$1"' runner-watchdog "$1" < /dev/null
 }
 
+# Log the alert $1 and run ALERT_CMD with it. Return 1 if nobody got it: the
+# command failed, or there is no command and the log write failed. The command
+# also runs if the log cannot be opened.
+send_alert() {
+  local logged=0 out=/dev/null
+  log "ALERT: $1" || logged=1
+  [ -n "$ALERT_CMD" ] || return "$logged"
+  if { : >> "$LOG"; } 2>/dev/null; then out=$LOG; fi
+  run_alert "$1" >> "$out" 2>&1
+}
+
 # Alert once on each unknown runner name in $1 (one per line). ALERTED_FILE
 # holds a line "SCOPE<tab>name" for each name it alerted on. Keep in it only
 # the names that are still unknown in this SCOPE, so that a name that comes
@@ -231,10 +253,7 @@ alert_unknown() {
       continue
     fi
     msg="Unknown self-hosted runner on GitHub ($SCOPE): $name"
-    log "ALERT: $msg"
-    if [ -z "$ALERT_CMD" ]; then
-      keep+="$SCOPE"$'\t'"$name"$'\n'
-    elif run_alert "$msg" >> "$LOG" 2>&1; then
+    if send_alert "$msg"; then
       keep+="$SCOPE"$'\t'"$name"$'\n'
     else
       # Not remembered, so the next check tries the alert again.
@@ -242,6 +261,42 @@ alert_unknown() {
     fi
   done <<< "$1"
   printf '%s' "$keep" > "$ALERTED_FILE.tmp" && mv "$ALERTED_FILE.tmp" "$ALERTED_FILE"
+}
+
+# Alert once if the disk gets full. DISK_LOW_FILE marks the alert. It goes
+# back to DISK_OK_FILE only when the free space is 2 GB above the limit, so
+# that a value that moves around the limit does not repeat the alert.
+check_disk() {
+  local limit=$DISK_LOW_FREE_GB free msg
+  case "$limit" in ''|*[!0-9]*|??????????*) limit=20 ;; esac
+  limit=$((10#$limit))
+  if [ "$limit" = 0 ]; then rm -f "$DISK_LOW_FILE" "$DISK_OK_FILE"; return 0; fi
+  free=$(df -P -k "$HOME" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print int($4 / 1048576) }')
+  # A failed df is not a full disk.
+  [ -n "$free" ] || return 0
+  if [ "$free" -ge "$limit" ]; then
+    if [ -e "$DISK_LOW_FILE" ] && [ "$free" -ge $((limit + 2)) ]; then
+      if mv -f "$DISK_LOW_FILE" "$DISK_OK_FILE" 2>/dev/null || rm -f "$DISK_LOW_FILE" 2>/dev/null; then
+        log "disk space is fine again: $free GB free"
+      else
+        log "could not clear $DISK_LOW_FILE; the next check tries again"
+      fi
+    elif [ ! -e "$DISK_LOW_FILE" ] && [ ! -e "$DISK_OK_FILE" ]; then
+      : > "$DISK_OK_FILE"
+    fi
+    return 0
+  fi
+  [ ! -e "$DISK_LOW_FILE" ] || return 0
+  msg="Low disk space on runner host $(hostname -s): $free GB free (limit $limit GB)"
+  if ! send_alert "$msg"; then
+    # Not marked, so the next check tries the alert again.
+    log "ALERT_CMD failed for the low disk space"
+    return 0
+  fi
+  if ! mv -f "$DISK_OK_FILE" "$DISK_LOW_FILE" 2>/dev/null && ! { : > "$DISK_LOW_FILE"; } 2>/dev/null; then
+    log "could not write $DISK_LOW_FILE; the next check sends the alert again"
+  fi
+  return 0
 }
 
 # Read the merged runner list on stdin. Print the name of each runner on this
@@ -287,9 +342,10 @@ for rdir in sorted(glob.glob(os.path.join(home, "actions-runner-*"))):
 main() {
   local body complete uid name status busy p plist label strikes_file n hint
   mkdir -p "$STATE" "$(dirname "$LOG")"
+  read_conf "$CONF_FILE"
+  check_disk
   [ -r "$TOKEN_FILE" ] || { log "no token at $TOKEN_FILE"; exit 1; }
   TOKEN=$(tr -d '[:space:]' < "$TOKEN_FILE")
-  read_conf "$CONF_FILE"
   fix_dns
 
   if ! fetch_pages; then

@@ -69,6 +69,7 @@
 # Allowlist (ALLOWED_PREFIXES, ALERT_CMD in runner.conf): the script copies
 # them to ~/.runner-watchdog/watchdog.conf. The watchdog then alerts on each
 # runner on GitHub whose name starts with none of the prefixes. Empty: off.
+# DISK_LOW_FREE_GB goes there too: the watchdog alerts if the disk gets full.
 #
 # Automatic re-registration (AUTO_REREGISTER=yes): a root LaunchDaemon
 # (runner-reregister.sh) registers a runner that GitHub deleted again, with
@@ -335,6 +336,11 @@ if ! check_prefixes "$ALLOWED_PREFIXES"; then
   exit 1
 fi
 ALLOWED_PREFIXES=$VALID
+if ! check_disk_limit "$DISK_LOW_FREE_GB"; then
+  echo "runner.conf has a bad value: DISK_LOW_FREE_GB=$DISK_LOW_FREE_GB (use a whole number of GB)" >&2
+  exit 1
+fi
+DISK_LOW_FREE_GB=$VALID
 
 # Save after a question, and save an old file (RUNNER_COUNT) in the new form.
 if [ "$asked" = 1 ] || [ "$CONF_OLD" = 1 ]; then
@@ -348,7 +354,7 @@ done
 for g in "${!GROUP_NAMES[@]}"; do
   echo "  GROUP=${GROUP_NAMES[g]}:${GROUP_COUNTS[g]}:${GROUP_LABELS[g]}"
 done
-for key in AUTO_REREGISTER ALLOWED_PREFIXES ALERT_CMD; do
+for key in AUTO_REREGISTER ALLOWED_PREFIXES ALERT_CMD DISK_LOW_FREE_GB; do
   if [ -n "${!key}" ]; then echo "  $key=${!key}"; fi
 done
 if [ -n "${REREGISTER_TOKEN:-}" ]; then
@@ -836,7 +842,8 @@ cat > "$AGENTS/com.ben.runner-watchdog.plist" <<EOF
 </plist>
 EOF
 # The watchdog reads its settings as data from this file.
-printf 'ALLOWED_PREFIXES=%s\nALERT_CMD=%s\n' "$ALLOWED_PREFIXES" "$ALERT_CMD" > "$WATCHDOG_CONF.tmp"
+printf 'ALLOWED_PREFIXES=%s\nALERT_CMD=%s\nDISK_LOW_FREE_GB=%s\n' \
+  "$ALLOWED_PREFIXES" "$ALERT_CMD" "$DISK_LOW_FREE_GB" > "$WATCHDOG_CONF.tmp"
 mv "$WATCHDOG_CONF.tmp" "$WATCHDOG_CONF"
 launchctl bootout "gui/$(id -u)/com.ben.runner-watchdog" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$AGENTS/com.ben.runner-watchdog.plist"

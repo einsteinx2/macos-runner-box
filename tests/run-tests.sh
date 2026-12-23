@@ -170,8 +170,10 @@ make_runner() {
     "$(printf '%s' "$body" | unknown_runners "")" ""
 
   conf="$TMP/watchdog.conf"
-  printf 'ALLOWED_PREFIXES=box-,laptop-\nALERT_CMD=notify --to "me" x=y\n# ALERT_CMD=no\n' > "$conf"
+  printf 'ALLOWED_PREFIXES=box-,laptop-\nALERT_CMD=notify --to "me" x=y\n# ALERT_CMD=no\nDISK_LOW_FREE_GB=35\n' > "$conf"
   read_conf "$conf"
+  check "read_conf reads DISK_LOW_FREE_GB" "$DISK_LOW_FREE_GB" "35"
+  DISK_LOW_FREE_GB=""
   check "read_conf reads ALLOWED_PREFIXES" "$ALLOWED_PREFIXES" "box-,laptop-"
   check "read_conf keeps ALERT_CMD as it is" "$ALERT_CMD" 'notify --to "me" x=y'
 
@@ -211,6 +213,86 @@ make_runner() {
   alert_unknown "rogue-8"
   check "a name in a new scope gets a new alert" "$(grep -c 'rogue-8' "$alerts")" "2"
   SCOPE=orgs/acme
+
+  # The low disk alert, with a fake df that has FREE_GB free.
+  DISK_LOW_FILE="$TMP/disk-low" DISK_OK_FILE="$TMP/disk-ok"
+  df() {
+    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+    printf '/dev/disk3s5 1 1 %s 1%% /\n' "$((FREE_GB * 1048576))"
+  }
+  # Run the check two times with $1 GB free, and print the number of alerts.
+  disk_run() {
+    : > "$alerts"
+    FREE_GB=$1
+    check_disk
+    check_disk
+    grep -c 'Low disk space on runner host' "$alerts"
+  }
+  disk_state() { if [ -e "$DISK_LOW_FILE" ]; then echo low; else echo fine; fi; }
+  check "check_disk: no alert at the default limit" "$(disk_run 20)" "0"
+  check "check_disk alerts once under the limit" "$(disk_run 19)" "1"
+  check "check_disk stays quiet while the disk is low" "$(disk_run 5)" "0"
+  check "check_disk: no new alert around the limit" "$(disk_run 21):$(disk_run 19)" "0:0"
+  check "check_disk alerts again after a recovery" "$(disk_run 22):$(disk_run 19)" "0:1"
+  rm -f "$DISK_LOW_FILE"
+  DISK_LOW_FREE_GB=50
+  check "check_disk uses DISK_LOW_FREE_GB" "$(disk_run 50):$(disk_run 49)" "0:1"
+  DISK_LOW_FREE_GB=0
+  check "check_disk: 0 turns the check off" "$(disk_run 0):$(disk_state)" "0:fine"
+  DISK_LOW_FREE_GB="" ALERT_CMD=false FREE_GB=1
+  check_disk
+  check "check_disk does not remember a failed alert" "$(disk_state)" "fine"
+  ALERT_CMD=""
+  check_disk
+  check "check_disk with no ALERT_CMD logs once" "$(disk_state)" "low"
+
+  # The marker is a file from before the disk got full.
+  FREE_GB=30
+  check_disk
+  inode=$(/usr/bin/stat -f %i "$DISK_OK_FILE")
+  FREE_GB=1
+  check_disk
+  check "the low disk marker needs no new file" "$(/usr/bin/stat -f %i "$DISK_LOW_FILE")" "$inode"
+  rm -f "$DISK_LOW_FILE"
+
+  # A recovery whose rename fails still allows the next alert.
+  check_disk
+  mv() { return 1; }
+  FREE_GB=30
+  check_disk
+  check "a recovery needs no rename" "$(disk_state)" "fine"
+  FREE_GB=1
+  check_disk
+  rm() { return 1; }
+  FREE_GB=30
+  check_disk
+  unset -f mv rm
+  check "a low disk marker that stays is in the log" "$(disk_state):$(grep -c "could not clear $DISK_LOW_FILE" "$LOG")" "low:1"
+  rm -f "$DISK_LOW_FILE"
+  FREE_GB=1
+
+  # The log is not writable: its directory is missing.
+  good_log=$LOG good_alerted=$ALERTED_FILE
+  LOG="$TMP/no-such-dir/log" ALERTED_FILE="$TMP/alerted-no-log"
+  check_disk 2>/dev/null
+  alert_unknown "rogue-20" 2>/dev/null
+  check "an alert that no log holds is not remembered" "$(disk_state):$(cat "$ALERTED_FILE")" "fine:"
+  ALERT_CMD="printf '%s\n' >> '$TMP/sent'"
+  check_disk 2>/dev/null
+  alert_unknown "rogue-20" 2>/dev/null
+  check "ALERT_CMD runs with no log" "$(grep -c . "$TMP/sent"):$(disk_state):$(grep -c rogue-20 "$ALERTED_FILE")" "2:low:1"
+  LOG=$good_log ALERTED_FILE=$good_alerted
+  rm -f "$DISK_LOW_FILE"
+
+  # The marker is not writable: the alert repeats, and the log says why.
+  DISK_LOW_FILE="$TMP/no-such-dir/disk-low"
+  check_disk
+  check "a marker that fails is in the log" "$(grep -c "could not write $DISK_LOW_FILE" "$LOG")" "1"
+  DISK_LOW_FILE="$TMP/disk-low" ALERT_CMD=""
+  df() { return 1; }
+  check_disk
+  check "check_disk: a failed df is no alert" "$(disk_state)" "fine"
+  unset -f df
 
   make_runner "$HOME/actions-runner-1" 11 box-1 https://github.com/acme
   make_runner "$HOME/actions-runner-2" 77 box-2 https://github.com/Acme/ .runner_migrated
@@ -829,7 +911,7 @@ make_runner() {
   printf '%s\n' "RUNNER_URL=https://github.com/acme" "RUNNER_PREFIX=\"box-\"" \
     "LABELS=self-hosted" "KEEP_AWAKE=no" "GROUP=build:2:build" \
     "AUTO_REREGISTER=yes" "ALLOWED_PREFIXES=box-,laptop-" \
-    "ALERT_CMD=notify --title 'Runner box'" > "$conf"
+    "ALERT_CMD=notify --title 'Runner box'" "DISK_LOW_FREE_GB=35" > "$conf"
   load_config "$conf"
   check "load_config removes the quotes of a value" "$RUNNER_PREFIX" "box-"
   check "load_config keeps the quotes of ALERT_CMD" "$ALERT_CMD" "notify --title 'Runner box'"
@@ -837,8 +919,8 @@ make_runner() {
   check_groups
   save_config "$conf"
   load_config "$conf"
-  check "save_config keeps the new settings" "$AUTO_REREGISTER|$ALLOWED_PREFIXES|$ALERT_CMD" \
-    "yes|box-,laptop-|notify --title 'Runner box'"
+  check "save_config keeps the new settings" "$AUTO_REREGISTER|$ALLOWED_PREFIXES|$ALERT_CMD|$DISK_LOW_FREE_GB" \
+    "yes|box-,laptop-|notify --title 'Runner box'|35"
   AUTO_REREGISTER="" ALLOWED_PREFIXES="" ALERT_CMD=""
   save_config "$conf"
   check "save_config writes no empty AUTO_REREGISTER" "$(grep -c '^AUTO_REREGISTER' "$conf")" "0"
@@ -856,6 +938,13 @@ make_runner() {
   fi
   if check_prefixes ""; then check "check_prefixes accepts empty" "$VALID" ""; else fail "check_prefixes accepts empty"; fi
   if check_prefixes "box-,a b"; then fail "check_prefixes refuses a space"; else pass "check_prefixes refuses a space"; fi
+
+  for v in "" 0 50; do
+    if check_disk_limit "$v"; then check "check_disk_limit accepts '$v'" "$VALID" "$v"; else fail "check_disk_limit accepts '$v'"; fi
+  done
+  for v in -1 10% 5GB; do
+    if check_disk_limit "$v"; then fail "check_disk_limit refuses $v"; else pass "check_disk_limit refuses $v"; fi
+  done
 
   # A name or a label that starts with "-" reads as an option of config.sh,
   # and the daemon refuses a name that starts with ".".
