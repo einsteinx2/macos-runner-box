@@ -59,10 +59,27 @@ wrong_name() {
   return 2
 }
 
+# Print the servers that GitHub chose for the last jobs, such as
+# run-actions-2-azure-eastus.actions.githubusercontent.com. They change, so read
+# them from the newest logs of each runner on this Mac.
+job_hosts() {
+  local dir kind f newest
+  for dir in "$HOME"/actions-runner-*/_diag; do
+    for kind in Runner Worker; do
+      newest=""
+      # The names hold the time, so the last one is the newest.
+      for f in "$dir/$kind"_*.log; do
+        if [ -f "$f" ]; then newest=$f; fi
+      done
+      if [ -n "$newest" ]; then tail -n 3000 "$newest"; fi
+    done
+  done | grep -oE '(run-actions|pipelines)[a-z0-9-]*\.actions\.githubusercontent\.com' | sort -u | head -8
+}
+
 # Clear the DNS cache if it holds a wrong address for a GitHub server.
 fix_dns() {
   local host bad="" rc=0
-  for host in $GITHUB_HOSTS; do
+  for host in $GITHUB_HOSTS $(job_hosts); do
     if wrong_name "$host"; then bad=$host; break; fi
   done
   [ -n "$bad" ] || return 0

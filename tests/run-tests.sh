@@ -119,6 +119,20 @@ make_runner() {
     BAD_MSG=$mismatch
     check "fix_dns clears the cache for $BAD_HOST" "$(dns_run)" "-n $DNS_RESET|$BAD_HOST: correct after the DNS reset"
   done
+  diag="$HOME/actions-runner-dns-1/_diag"
+  mkdir -p "$diag"
+  echo "https://run-actions-1-azure-eastus.actions.githubusercontent.com/old" > "$diag/Runner_20260101-000000-utc.log"
+  echo "POST https://run-actions-2-azure-eastus.actions.githubusercontent.com/42 https://example.com" > "$diag/Runner_20260102-000000-utc.log"
+  echo "https://pipelinesghubeus26.actions.githubusercontent.com/x" > "$diag/Worker_20260102-000000-utc.log"
+  check "job_hosts reads the servers of the newest logs" "$(job_hosts | tr '\n' ' ')" \
+    "pipelinesghubeus26.actions.githubusercontent.com run-actions-2-azure-eastus.actions.githubusercontent.com "
+  BAD_HOST=run-actions-2-azure-eastus.actions.githubusercontent.com
+  mismatch="SSL: no alternative certificate subject name matches target host name '$BAD_HOST'"
+  BAD_MSG=$mismatch
+  check "fix_dns clears the cache for a server of the last job" "$(dns_run)" "-n $DNS_RESET|$BAD_HOST: correct after the DNS reset"
+  rm -r "$HOME/actions-runner-dns-1"
+  check "job_hosts prints nothing with no logs" "$(job_hosts)" ""
+  BAD_HOST=github.com mismatch="SSL: no alternative certificate subject name matches target host name 'github.com'"
   BAD_MSG="SSL: certificate subject name 'github.com' does not match target host name '$BAD_HOST'"
   check "fix_dns reads the other text of curl" "$(dns_run)" "-n $DNS_RESET|$BAD_HOST: correct after the DNS reset"
   BAD_MSG=$mismatch AFTER_MSG=$mismatch

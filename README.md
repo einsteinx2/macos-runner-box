@@ -224,7 +224,7 @@ The watchdog alerts one time for each name in each org or repo. It keeps the nam
 
 ## A wrong address in the DNS cache
 
-macOS can keep a wrong address for a GitHub server in its DNS cache. The server then answers with a certificate for another name, jobs fail in "Set up job", the runners go offline, and a restart does not help. The runner log shows `RemoteCertificateNameMismatch`. At each run (every two minutes), the watchdog checks the certificates of the main servers that a runner needs (`GITHUB_HOSTS` in `runner-watchdog.sh`) and clears the cache if one is for another name.
+macOS can keep a wrong address for a GitHub server in its DNS cache. The server then answers with a certificate for another name, jobs fail in "Set up job", the runners go offline, and a restart does not help. The runner log shows `RemoteCertificateNameMismatch`. At each run (every two minutes), the watchdog checks the certificates of the main servers that a runner needs (`GITHUB_HOSTS` in `runner-watchdog.sh`, and the servers of the last jobs from the runner logs) and clears the cache if one is for another name.
 
 The reset needs root, so an administrator installs two files one time. Without them, the watchdog only logs the fault.
 
