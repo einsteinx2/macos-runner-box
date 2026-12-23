@@ -926,6 +926,37 @@ make_runner() {
 ) || fails=$?
 
 # ---------------------------------------------------------------------------
+# keep_awake_off
+
+(
+  # shellcheck source=runner-lib.sh
+  . "$ROOT/runner-lib.sh"
+  CAFFEINATE_PLIST="$TMP/caffeinate.plist" PMSET_SNAPSHOT="$TMP/no-snapshot" LOADED=1 BOOTOUT=1
+  sudo() { "$@"; }
+  pmset() { :; }
+  # A bootout with BOOTOUT=slow ends only during the first sleep.
+  sleep() { [ "$BOOTOUT" != slow ] || LOADED=0; }
+  launchctl() {
+    case "$1" in
+      print) [ "$LOADED" = 1 ] ;;
+      bootout) [ "$BOOTOUT" = 0 ] && LOADED=0 ;;
+    esac
+  }
+  if keep_awake_off > /dev/null 2>&1; then fail "keep_awake_off reports a daemon that still runs"; else pass "keep_awake_off reports a daemon that still runs"; fi
+  : > "$CAFFEINATE_PLIST"
+  keep_awake_off > /dev/null 2>&1
+  check "keep_awake_off keeps the plist of a daemon that still runs" "$?:$(ls "$CAFFEINATE_PLIST")" "1:$CAFFEINATE_PLIST"
+  BOOTOUT=0
+  keep_awake_off > /dev/null 2>&1
+  check "keep_awake_off removes the daemon" "$?:$LOADED:$(ls "$CAFFEINATE_PLIST" 2>/dev/null)" "0:0:"
+  LOADED=1 BOOTOUT=slow
+  : > "$CAFFEINATE_PLIST"
+  keep_awake_off > /dev/null 2>&1
+  check "keep_awake_off waits for a daemon that stops late" "$?:$LOADED:$(ls "$CAFFEINATE_PLIST" 2>/dev/null)" "0:0:"
+  exit "$fails"
+) || fails=$?
+
+# ---------------------------------------------------------------------------
 # The settings in runner.conf
 
 (

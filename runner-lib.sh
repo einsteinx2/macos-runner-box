@@ -631,22 +631,36 @@ restore_power_settings() {
   sudo pmset -a disablesleep "$sd"
 }
 
+# Unload the caffeinate LaunchDaemon. Return 1 if it is still loaded.
+stop_caffeinate() {
+  local n
+  sudo launchctl bootout "system/$CAFFEINATE_LABEL" 2>/dev/null || true
+  # launchd can still list the daemon for a moment after the bootout.
+  for n in 1 2 3 4 5; do
+    caffeinate_loaded || return 0
+    [ "$n" = 5 ] || sleep 1
+  done
+  echo "launchctl bootout failed for $CAFFEINATE_LABEL, so keep-awake is still on. Run this script again." >&2
+  return 1
+}
+
 # Turn keep-awake off. Stop and remove the caffeinate LaunchDaemon, then
 # restore the power settings from the snapshot. With no snapshot, if the
 # daemon plist existed (an older version of the setup script set up the Mac),
 # restore the pmset defaults. With no snapshot, no plist and no loaded daemon,
-# change nothing. Safe to run again. Uses sudo.
+# change nothing. If the daemon does not stop, return 1 and change nothing
+# else. Safe to run again. Uses sudo.
 keep_awake_off() {
   local had_daemon=0 stopped=0
   if [ -f "$CAFFEINATE_PLIST" ]; then
     had_daemon=1
-    sudo launchctl bootout "system/$CAFFEINATE_LABEL" 2>/dev/null || true
+    stop_caffeinate || return 1
     sudo rm -f "$CAFFEINATE_PLIST"
     echo "Removed the caffeinate LaunchDaemon."
   elif caffeinate_loaded; then
     # The daemon is loaded with no plist: an earlier "off" removed the plist,
     # but its bootout failed (for example, a failed sudo password).
-    sudo launchctl bootout "system/$CAFFEINATE_LABEL" 2>/dev/null || true
+    stop_caffeinate || return 1
     stopped=1
     echo "Stopped the caffeinate LaunchDaemon."
   fi
