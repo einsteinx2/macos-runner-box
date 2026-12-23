@@ -33,11 +33,26 @@ set -uo pipefail
 
 die() { echo "$*" >&2; exit 1; }
 
+# Return 0 if the file or directory $1 has no ACL.
+no_acl() {
+  local acl
+  # ls -e prints each ACL entry on a line of its own after the first line.
+  # The first line shows "@", not "+", if it also has extended
+  # attributes, so count the lines. stat cannot show an ACL.
+  # shellcheck disable=SC2012
+  acl=$(ls -led "$1" 2>/dev/null) || { echo "Could not read the ACL of $1." >&2; return 1; }
+  if [ -z "$acl" ] || [ "$(printf '%s\n' "$acl" | wc -l | tr -d ' ')" != 1 ]; then
+    echo "$1 has an ACL." >&2
+    return 1
+  fi
+  case "$acl" in ??????????+*) echo "$1 has an ACL." >&2; return 1 ;; esac
+}
+
 # Return 0 if the directory $1 is safe for root: not a symbolic link, owned
 # by root, with no write permission and no ACL for another user or a group.
 # Else another user could replace the files in it, and root would use them.
 root_only_dir() {
-  local d=$1 owner mode acl
+  local d=$1 owner mode
   if [ -L "$d" ] || [ ! -d "$d" ]; then
     echo "$d is not a directory, or is a symbolic link." >&2
     return 1
@@ -49,16 +64,7 @@ root_only_dir() {
     echo "$d is writable by a group or by other users." >&2
     return 1
   fi
-  # ls -e prints each ACL entry on a line of its own after the first line.
-  # The first line shows "@", not "+", if the directory also has extended
-  # attributes, so count the lines. stat cannot show an ACL.
-  # shellcheck disable=SC2012
-  acl=$(ls -led "$d" 2>/dev/null) || { echo "Could not read the ACL of $d." >&2; return 1; }
-  if [ -z "$acl" ] || [ "$(printf '%s\n' "$acl" | wc -l | tr -d ' ')" != 1 ]; then
-    echo "$d has an ACL." >&2
-    return 1
-  fi
-  case "$acl" in ??????????+*) echo "$d has an ACL." >&2; return 1 ;; esac
+  no_acl "$d"
 }
 
 # Check each existing directory from / to $1 with root_only_dir. Stop at the
@@ -94,7 +100,7 @@ root_dir() {
 }
 
 # Return 0 if the file $1 is safe for root: a regular file that root owns
-# and that no group and no other user can change.
+# and that no group and no other user can change, also not with an ACL.
 root_only_file() {
   local owner mode
   [ -f "$1" ] && [ ! -L "$1" ] || { echo "$1 is not a regular file." >&2; return 1; }
@@ -102,6 +108,7 @@ root_only_file() {
   [ "${owner:-}" = 0 ] || { echo "$1 is not owned by root." >&2; return 1; }
   case "${mode:-}" in ''|*[!0-7]*) return 1 ;; esac
   if (( 8#$mode & 8#022 )); then echo "$1 is writable by a group or by other users." >&2; return 1; fi
+  no_acl "$1"
 }
 
 # Ask the question $1 on the terminal. Return 0 for yes.

@@ -869,6 +869,13 @@ make_runner() {
   refuses_dir "a directory of another owner"
   stat() { printf '0 775\n'; }
   refuses_dir "a directory that a group can write"
+  f="$TMP/acl-file"
+  : > "$f"
+  stat() { printf '0 755\n'; }
+  ls() { printf -- '-rwxr-xr-x  1 root  wheel  64 Dec 21 12:00 %s\n' "$f"; }
+  if root_only_file "$f" 2>/dev/null; then pass "root_only_file accepts a root file"; else fail "root_only_file accepts a root file"; fi
+  ls() { printf -- '-rwxr-xr-x@ 1 root  wheel  64 Dec 21 12:00 %s\n 0: user:someone allow write\n' "$f"; }
+  if root_only_file "$f" 2>/dev/null; then fail "root_only_file refuses an ACL"; else pass "root_only_file refuses an ACL"; fi
   unset -f stat ls
 
   # inventory_lines computes the runners of a runner.conf.
